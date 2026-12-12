@@ -4,11 +4,16 @@ import math
 import os
 from ....ext import exllamav3_ext as ext
 from ....util.progress import ProgressBar
-from ....util.memory import free_mem, list_gpu_tensors
+from ....util.memory import free_mem
 from ....util.hadamard import get_hadamard_dt
-from ....util import cuda_sync_active
+from .hessian_packed import resolve_H_count, unpack
 from ....util.tensor import save_tensor_image
 from functools import lru_cache
+
+# Conversion on unified-memory systems (convert.py --no_swap, the default on integrated GPUs): a host copy of a
+# device tensor is a second copy in the same memory pool, so the parking of Hessians, factors and weights on
+# the CPU between uses is skipped and the copies that doubled as clones become plain clones
+NO_SWAP = False
 import threading
 
 # Constant
@@ -18,13 +23,26 @@ codebook_scale = 1.24371088
 codebook_mcg_mult = 0xCBAC1FED
 codebook_mul1_mult = 0x83DCD12D
 
-# TrellisMX shares mcg's multiplier and its exact stream layout, but the encoder targets the value
-# the decoder produces AFTER doubling and casting to E4M3, so it MUST be decoded that way: reading
-# it as plain mcg adds the whole cast error (rfn 0.0267 on the codebook), which swamps a converged
-# layer's own error. It therefore gets its own sentinel and is never tagged mcg. The kernels select
-# it with mcg and mul1 both set, a pair they previously rejected as invalid, which keeps every
-# kernel signature unchanged.
-codebook_trellismx_mult = 0xCBAC1FED
+
+def quant_codebook(quant_args: dict) -> tuple[bool, bool]:
+    """(mcg, mul1) codebook selection of quant_args: {"mcg": True} or {"mul1": True} selects that codebook, neither
+    (or False) the default 3INST. Encoder, packing and the stored marker all read the selection through here, so the
+    trellis and the marker naming its codebook cannot disagree"""
+    mcg, mul1 = bool(quant_args.get("mcg")), bool(quant_args.get("mul1"))
+    assert not (mcg and mul1), "quant_args selects both the mcg and mul1 codebooks"
+    return mcg, mul1
+
+
+def codebook_markers(quant_args: dict) -> dict[str, torch.Tensor]:
+    """The marker tensor naming the selected codebook, as stored next to the trellis ({} for 3INST). Safetensors
+    has no uint32, and since the multipliers are locked the stored values are never read: only the presence of
+    the marker tells inference which codebook a tensor uses"""
+    mcg, mul1 = quant_codebook(quant_args)
+    if mcg:
+        return {"mcg": torch.tensor(codebook_mcg_mult, dtype = torch.uint32).view(torch.int)}
+    if mul1:
+        return {"mul1": torch.tensor(codebook_mul1_mult, dtype = torch.uint32).view(torch.int)}
+    return {}
 
 @lru_cache
 def tensor_core_perm(device):
@@ -57,22 +75,141 @@ def tensor_core_perm_i(device):
     return torch.argsort(tensor_core_perm(device))
 
 
-@lru_cache
-def get_temp_buffers(device, K: int):
-    # temp_edges is bit-packed (2 bits/edge for K<=2, 4 bits/edge for K=3..4, 8 bits/edge for K>=5),
-    # so we can size each wave to >= 4*SMs (K=2) or 6*SMs (K>=3) without blowing VRAM.
-    edges = 65536 >> K
-    edges_bytes = (edges >> 2) if K <= 2 else ((edges >> 1) if K <= 4 else edges)
-    mp_count = torch.cuda.get_device_properties(device).multi_processor_count
+def _history_div(K: int, tile_len: int, hyb_env: str | None = None) -> int:
+    """Bytes of traceback history per state is 1 / this. Mirrors qt_history_div in quantize.cu: one bit for
+    K = 1, and the K-bit branch index packed into 2 / 4 bits for the hybrid kernels (K = 2..4, CUDA, 256-element
+    tiles; EXL3_QT_HYBRID=0 turns them off)"""
     if K == 1:
-        max_batch_size = max(256, 2 * mp_count)
-    elif K == 2:
-        max_batch_size = max(256, 4 * mp_count)
-    else:
-        max_batch_size = max(256, 6 * mp_count)
-    temp_costs = torch.empty((max_batch_size, 2, edges), dtype = torch.half, device = device)
-    temp_edges = torch.empty((max_batch_size, 256, edges_bytes), dtype = torch.uint8, device = device)
+        return 8
+    hyb = os.environ.get("EXL3_QT_HYBRID", "") if hyb_env is None else hyb_env
+    if tile_len == 256 and 2 <= K <= 4 and not torch.version.hip and hyb[:1] != "0":
+        return 4 if K == 2 else 2
+    return 1
+
+
+@lru_cache
+def _get_temp_buffers_cached(index: int, K: int, tile_len: int, cb: int, opt_env: str, hyb_env: str):
+    device = torch.device("cuda", index)
+    # The extension picks the kernel per architecture / K / codebook and reports the wave it can
+    # keep resident (blocks per SM x SMs); the dense specializations keep costs in shared memory
+    # and store one branch bit (K = 1) or byte (K >= 2) per state
+    optimized, wave = ext.quantize_tiles_scratch(index, K, cb == 1, cb == 2, tile_len)
+    if optimized:
+        history_cols = (65536 >> K) // _history_div(K, tile_len, hyb_env)
+        temp_costs = torch.empty((1,), dtype = torch.half, device = device)
+        temp_edges = torch.empty((wave, tile_len, history_cols), dtype = torch.uint8, device = device)
+        return temp_costs, temp_edges
+
+    # The kernel runs one block per tile and caps each wave at min(temp_costs.size(0), 2 * SMs). At K >= 4 the
+    # temp buffers are cheap enough to size for full occupancy on large GPUs (+17% throughput on GB202 at big
+    # batches); at lower K, temp_edges is multiple GB already and 256 stays the cap
+    max_batch_size = 256
+    if K >= 4:
+        mp_count = torch.cuda.get_device_properties(device).multi_processor_count
+        # The kernel may run up to 1024 / threads blocks per SM (see quantize_tiles_kernel.cuh)
+        blocks_per_sm = {7: 4, 8: 8}.get(K, 2)
+        max_batch_size = max(256, blocks_per_sm * mp_count)
+    temp_costs = torch.zeros((max_batch_size, 2, 65536 >> K), dtype = torch.half, device = device)
+    temp_edges = torch.zeros((max_batch_size, tile_len, 65536 >> K), dtype = torch.short, device = device)
     return temp_costs, temp_edges
+
+
+def get_temp_buffers(device, K: int, tile_len: int = 256, cb: int = 0):
+    index = torch.device(device).index if not isinstance(device, int) else device
+    if index is None:
+        index = torch.cuda.current_device()
+    return _get_temp_buffers_cached(
+        index,
+        K,
+        tile_len,
+        cb,
+        os.environ.get("EXL3_QT_OPTIMIZED"),
+        os.environ.get("EXL3_QT_HYBRID", ""),
+    )
+
+
+get_temp_buffers.cache_clear = _get_temp_buffers_cached.cache_clear
+get_temp_buffers.cache_info = _get_temp_buffers_cached.cache_info
+
+
+def frac_k(K):
+    """(KA, MASK) for a half-integer bitrate K = KA + 0.5: alternating KA- and (KA + 1)-bit trellis
+    steps (MASK 0xAAAA, period 16). None for integer K. Half steps keep every tile a whole number of
+    32-bit words (streamable with int4 loads); the kernels accept any period-16 pattern, but only the
+    alternating one is instantiated."""
+    if isinstance(K, int) or float(K).is_integer():
+        return None
+    ka = int(K)
+    assert abs(ka + 0.5 - K) < 1e-9, f"fractional bitrate {K} must be a half-integer"
+    return ka, 0xAAAA
+
+
+def trellis_words(K) -> int:
+    """uint16 words per 256-weight tile at bitrate K (16 * K, an integer for half-integer K)"""
+    w = 16 * K
+    assert float(w).is_integer(), f"bitrate {K}: tile is not a whole number of uint16 words"
+    return int(w)
+
+
+def _frac_shmem_bytes(ka: int) -> int:
+    """Shared memory of the hybrid half-rate kernel (mirrors qt_frac_hybrid_shmem in the extension)"""
+    return 256 * 2 + 64 + 128 + ((65536 >> ka) + (65536 >> (ka + 1))) * 2
+
+
+def _frac_slot_bytes(ka: int) -> int:
+    """History bytes of one resident block of the hybrid half-rate kernel (qt_frac_hybrid_slot_bytes)"""
+    return 128 * (6144 if ka == 3 else 8192)
+
+
+def _use_hybrid_frac(device, ka: int) -> bool:
+    if torch.version.hip or os.environ.get("EXL3_QT_HYBRID", "")[:1] == "0" or not 1 <= ka <= 3:
+        return False
+    props = torch.cuda.get_device_properties(device)
+    opt_env = os.environ.get("EXL3_QT_OPTIMIZED")
+    if opt_env is not None:
+        if opt_env[:1] != "1":
+            return False
+    elif props.major != 12:
+        return False
+    return getattr(props, "shared_memory_per_block_optin", 0) >= _frac_shmem_bytes(ka)
+
+
+@lru_cache
+def _get_temp_buffers_frac_cached(index: int, ka: int, hybrid: bool):
+    device = torch.device("cuda", index)
+    if hybrid:
+        # One history slot per resident block (one block per SM); costs live in shared memory
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        return (torch.empty((1,), dtype = torch.half, device = device),
+                torch.empty((sms, _frac_slot_bytes(ka)), dtype = torch.uint8, device = device))
+    edges = 65536 >> ka
+    temp_costs = torch.zeros((128, 2, edges), dtype = torch.half, device = device)
+    temp_edges = torch.zeros((128, 256, edges), dtype = torch.short, device = device)
+    return temp_costs, temp_edges
+
+
+def get_temp_buffers_frac(device, ka: int):
+    index = torch.device(device).index if not isinstance(device, int) else device
+    if index is None:
+        index = torch.cuda.current_device()
+    return _get_temp_buffers_frac_cached(index, ka, _use_hybrid_frac(index, ka))
+
+
+get_temp_buffers_frac.cache_clear = _get_temp_buffers_frac_cached.cache_clear
+get_temp_buffers_frac.cache_info = _get_temp_buffers_frac_cached.cache_info
+
+
+def quantize_tiles_frac(tiles, quant_args: dict):
+    """Half-integer bitrate (KA + 0.5): alternating pattern of KA / KA+1-bit steps. mul1 codebook only"""
+    tiles = tiles.contiguous()
+    assert tiles.shape[1] == 256 and tiles.dtype == torch.float
+    assert quant_codebook(quant_args)[1], "fractional bitrates require the mul1 codebook"
+    ka, mask = frac_k(quant_args["K"])
+    quantized_tiles = torch.empty_like(tiles)
+    quantized_idx = torch.empty_like(tiles, dtype = torch.short)
+    temp_costs, temp_edges = get_temp_buffers_frac(tiles.device, ka)
+    ext.quantize_tiles_frac(tiles, quantized_tiles, quantized_idx, temp_costs, temp_edges, ka, mask)
+    return quantized_tiles, quantized_idx
 
 
 def quantize_tiles(tiles, quant_args: dict):
@@ -80,19 +217,23 @@ def quantize_tiles(tiles, quant_args: dict):
     Quantize a batch of 16x16 tiles on the current device.
 
     tiles is shaped (num_tiles, 256) in the kernel's expected element order. The CUDA extension returns both the
-    reconstructed float tile values and the short encoded indices used later for packing.
+    reconstructed float tile values and the short encoded indices used later for packing. Rows of another even
+    length (n-gram embedding vectors, mul1 codebook only) are accepted too and quantized as single tail-biting
+    rings.
     """
+    if frac_k(quant_args["K"]) is not None:
+        return quantize_tiles_frac(tiles, quant_args)
     tiles = tiles.contiguous()
-    assert tiles.shape[1] == 256
     assert tiles.dtype == torch.float
 
     K = quant_args["K"]
-    trellismx = "trellismx" in quant_args
-    mcg = "mcg" in quant_args or trellismx
-    mul1 = "mul1" in quant_args or trellismx
+    mcg, mul1 = quant_codebook(quant_args)
+    assert tiles.shape[1] == 256 or (mul1 and tiles.shape[1] % 2 == 0), \
+        "quantize_tiles: tile length must be 256, or an even row length with the mul1 codebook"
+    cb = 2 if mul1 else 1 if mcg else 0
     quantized_tiles = torch.empty_like(tiles)
     quantized_idx = torch.empty_like(tiles, dtype = torch.short)
-    temp_costs, temp_edges = get_temp_buffers(tiles.device, K)
+    temp_costs, temp_edges = get_temp_buffers(tiles.device, K, tiles.shape[1], cb)
     ext.quantize_tiles(
         tiles,
         quantized_tiles,
@@ -117,6 +258,8 @@ def arch_prior_speed(device: int) -> float:
     before any measurements exist. From measured conversion throughput: Ampere lands at about
     half of Ada, which is about 80% of Blackwell (Hopper assumed equal to Blackwell); anything
     older is pessimistically assumed half of Ampere."""
+    if torch.version.hip:
+        return 1.0                                    # no measurements (HIP's major is the gfx generation)
     major, minor = torch.cuda.get_device_capability(device)
     if major >= 9: return 5.0                        # Hopper, Blackwell
     if major == 8: return 4.0 if minor == 9 else 2.0  # Ada / Ampere
@@ -191,13 +334,21 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
     devices = quant_args["devices"]
     if len(devices) == 1:
         return quantize_tiles(tiles, quant_args)
+    frac = frac_k(quant_args["K"])
+    if frac is not None:
+        assert quant_codebook(quant_args)[1], "fractional bitrates require the mul1 codebook"
 
     # Get pinned buffers
     pin_tiles, pin_q_tiles, pin_q_idx = get_pinned(tiles.shape[0])
 
-    # Copy input tiles to pinned memory. Input is always on the first device in the split
+    # Copy input tiles to pinned memory. Input is always on the first device in the split. The caller produced
+    # the tiles on its current stream and will consume the results there (the batched scale search runs on the
+    # default stream; the LDLQ loops already run on main_stream, where both waits are no-ops), so the fan-out
+    # stream is ordered after the caller's stream on entry and the caller's stream after the fan-in on exit
     copy_input_event = torch.cuda.Event(blocking = False)
     main_stream = get_quant_stream(devices[0])
+    caller_stream = torch.cuda.current_stream(tiles.device)
+    main_stream.wait_stream(caller_stream)
     with torch.cuda.stream(main_stream):
         tiles = tiles.contiguous()
         pin_tiles.copy_(tiles, non_blocking = True)
@@ -274,21 +425,22 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
 
                 # Work buffers
                 K = quant_args["K"]
-                trellismx = "trellismx" in quant_args
-                mcg = "mcg" in quant_args or trellismx
-                mul1 = "mul1" in quant_args or trellismx
-                temp_costs, temp_edges = get_temp_buffers(device, K)
-
-                ext.quantize_tiles(
-                    dev_tiles,
-                    dev_q_tiles,
-                    dev_q_idx,
-                    temp_costs,
-                    temp_edges,
-                    K,
-                    mcg,
-                    mul1
-                )
+                mcg, mul1 = quant_codebook(quant_args)
+                if frac is not None:
+                    temp_costs, temp_edges = get_temp_buffers_frac(device, frac[0])
+                    ext.quantize_tiles_frac(dev_tiles, dev_q_tiles, dev_q_idx, temp_costs, temp_edges, frac[0], frac[1])
+                else:
+                    temp_costs, temp_edges = get_temp_buffers(device, K, 256, 2 if mul1 else 1 if mcg else 0)
+                    ext.quantize_tiles(
+                        dev_tiles,
+                        dev_q_tiles,
+                        dev_q_idx,
+                        temp_costs,
+                        temp_edges,
+                        K,
+                        mcg,
+                        mul1
+                    )
 
                 # Async copy back to pinned memory
                 pin_split_q_tiles[i].copy_(dev_q_tiles, non_blocking = True)
@@ -310,6 +462,7 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
         q_idx = torch.empty_like(tiles, dtype = torch.short, device = devices[0])
         q_tiles.copy_(pin_q_tiles, non_blocking = True)
         q_idx.copy_(pin_q_idx, non_blocking = True)
+    caller_stream.wait_stream(main_stream)
 
     return q_tiles, q_idx
 
@@ -351,23 +504,79 @@ def quantize_tiles_multigpu_sync(tiles, quant_args: dict):
     return quantized_tiles, quantized_idx
 
 
+# hipBLASLt 7.2 on gfx1201 (reached through rocBLAS for torch fp32 matmuls) silently returns wrong rows from
+# row 2^19 or 2^20 onward (algorithm-dependent) in fp32 GEMMs; https://github.com/ROCm/rocm-libraries/issues/13243.
+# The right-side rotation flattens to k * n / had_dim rows, which only the lm_head of large-vocab models exceeds
+# (2048 x 248320 -> ~4M rows), corrupting it. Keep every GEMM at or below 2^19 rows; chunking along k is exact,
+# so results are unchanged everywhere else
+_HAD_MAX_GEMM_ROWS = 1 << 19
+
 def preapply_had_l(x: torch.Tensor, had_dim):
     k, n = x.shape
-    x_dtype = x.dtype
-    x = x.to(torch.float)
-    had = get_hadamard_dt(had_dim, x.device, x.dtype, 1 / math.sqrt(had_dim))
-    x = (had @ x.view(-1, had_dim, n)).view(k, n)
-    x = x.to(x_dtype)
-    return x
+    out = torch.empty_like(x)
+    had = get_hadamard_dt(had_dim, x.device, torch.float, 1 / math.sqrt(had_dim))
+    rows = max(had_dim, 2048)
+    rows = (rows // had_dim) * had_dim
+
+    for i in range(0, k, rows):
+        actual_rows = min(rows, k - i)
+        out[i:i + actual_rows] = (
+            had @ x[i:i + actual_rows].float().reshape(-1, had_dim, n)
+        ).view(-1, n)
+    return out
 
 
 def preapply_had_r(x: torch.Tensor, had_dim):
     k, n = x.shape
-    x_dtype = x.dtype
-    x = x.to(torch.float)
-    had = get_hadamard_dt(had_dim, x.device, x.dtype, 1 / math.sqrt(had_dim))
-    x = (x.view(k, -1, had_dim) @ had).view(k, n)
-    x = x.to(x_dtype)
+    out = torch.empty_like(x)
+    had = get_hadamard_dt(had_dim, x.device, torch.float, 1 / math.sqrt(had_dim))
+    rows = max(1, _HAD_MAX_GEMM_ROWS * had_dim // n)
+
+    for i in range(0, k, rows):
+        actual_rows = min(rows, k - i)
+        out[i:i + actual_rows] = (
+            x[i:i + actual_rows].float().reshape(-1, had_dim) @ had
+        ).view(-1, n)
+    return out
+
+def _had_l_128_cuda(x: torch.Tensor, had_dim) -> bool:
+    """In-place left block-Hadamard through the extension's kernel (no temporary)."""
+    if x.numel() == 0 or had_dim != 128 or not x.is_cuda or x.dtype != torch.float or not x.is_contiguous() or x.dim() != 2 or x.shape[0] % 128 != 0:
+        return False
+    if os.environ.get("EXL3_HAD_TORCH") == "1" or x.shape[0] // 128 > 65535:
+        return False
+    ext.had_l_128(x)
+    return True
+
+
+def preapply_had_l_(x: torch.Tensor, had_dim):
+    if _had_l_128_cuda(x, had_dim):
+        return x
+    k, n = x.shape
+    had = get_hadamard_dt(had_dim, x.device, torch.float, 1 / math.sqrt(had_dim))
+    rows = max(had_dim, 2048)
+    rows = (rows // had_dim) * had_dim
+
+    for i in range(0, k, rows):
+        actual_rows = min(rows, k - i)
+        x[i:i + actual_rows] = (
+            had @ x[i:i + actual_rows].float().reshape(-1, had_dim, n)
+        ).view(-1, n)
+    return x
+
+
+def preapply_had_r_(x: torch.Tensor, had_dim):
+    if _had_r_128_cuda(x, had_dim):
+        return x
+    k, n = x.shape
+    had = get_hadamard_dt(had_dim, x.device, torch.float, 1 / math.sqrt(had_dim))
+    rows = max(1, _HAD_MAX_GEMM_ROWS * had_dim // n)
+
+    for i in range(0, k, rows):
+        actual_rows = min(rows, k - i)
+        x[i:i + actual_rows] = (
+            x[i:i + actual_rows].float().reshape(-1, had_dim) @ had
+        ).view(-1, n)
     return x
 
 
@@ -375,16 +584,54 @@ def blockwise_preapply_had_l_(x: torch.Tensor, had_dim):
     k, n = x.shape
     assert k % had_dim == 0
     assert x.dtype == torch.float
+    if _had_l_128_cuda(x, had_dim):
+        return
     had = get_hadamard_dt(had_dim, x.device, x.dtype, 1 / math.sqrt(had_dim))
-    x.copy_((had @ x.view(-1, had_dim, n)).view(k, n))
+    num_blocks = k // had_dim
+    try:
+        # One broadcast matmul over all blocks: (had_dim, had_dim) @ (num_blocks, had_dim, n)
+        x.copy_(torch.matmul(had, x.view(num_blocks, had_dim, n)).view(k, n))
+        return
+    except torch.OutOfMemoryError:
+        pass
+    for i in range(num_blocks):
+        start = i * had_dim
+        end = start + had_dim
+        block = x[start:end, :]  # shape (had_dim, n)
+        block_transformed = had @ block.view(had_dim, n)
+        x[start:end, :] = block_transformed
+
+
+def _had_r_128_cuda(x: torch.Tensor, had_dim) -> bool:
+    """In-place right block-Hadamard through the extension's kernel (no temporary). Same transform as the matmul"""
+    if x.numel() == 0 or had_dim != 128 or not x.is_cuda or x.dtype != torch.float or not x.is_contiguous() or x.dim() != 2 or x.shape[1] % 128 != 0:
+        return False
+    if os.environ.get("EXL3_HAD_TORCH") == "1" or x.shape[1] // 128 > 65535:
+        return False
+    ext.had_r_128(x, x, None, None, 1.0)
+    return True
 
 
 def blockwise_preapply_had_r_(x: torch.Tensor, had_dim):
     k, n = x.shape
     assert n % had_dim == 0
     assert x.dtype == torch.float
+    if _had_r_128_cuda(x, had_dim):
+        return
     had = get_hadamard_dt(had_dim, x.device, x.dtype, 1 / math.sqrt(had_dim))
-    x.copy_((x.view(k, -1, had_dim) @ had).view(k, n))
+    num_blocks = n // had_dim
+    try:
+        # One GEMM over all blocks: (k * num_blocks, had_dim) @ (had_dim, had_dim)
+        x.copy_(torch.mm(x.view(k * num_blocks, had_dim), had).view(k, n))
+        return
+    except torch.OutOfMemoryError:
+        pass
+    for i in range(num_blocks):
+        start = i * had_dim
+        end = start + had_dim
+        block = x[:, start:end]  # shape (k, had_dim)
+        block_transformed = block @ had
+        x[:, start:end] = block_transformed
 
 
 def save_failed_cholesky(H: torch.Tensor, quant_args: dict, debug_info: dict | None):
@@ -424,8 +671,9 @@ def block_ldl(H: torch.Tensor, b: int, quant_args: dict, verbose: bool, debug_in
         try:
             L = torch.linalg.cholesky(H)
             # H is not needed after this, move to CPU. Then overwrite H's GPU storage with L, since we can't otherwise
-            # free up that VRAM as the tensor is referenced by the parent frame
-            H_cpu = H.cpu()
+            # free up that VRAM as the tensor is referenced by the parent frame. Without swapping the kept copy is a
+            # device clone: same storage handoff, so the factor's layout (and every later step) is unchanged
+            H_cpu = H.clone() if NO_SWAP else H.cpu()
             H.copy_(L)  # VRAM copy, tiny overhead
             L = H
             H = H_cpu
@@ -472,12 +720,13 @@ def block_ldl(H: torch.Tensor, b: int, quant_args: dict, verbose: bool, debug_in
     # Invert each diagonal block
     DL = torch.linalg.inv(DL)
 
-    # Multiply each block's column with its inverse (batched matmul instead of Python loop)
+    # Multiply each block's column with its inverse
+    # (one batched matmul instead of a loop over the m block columns)
     L = torch.bmm(L.view(n, m, b).transpose(0, 1), DL).transpose(0, 1).reshape(n, n).contiguous()
 
     # Insert block identity matrices along the diagonal.
     # TODO: Figure out if this is necessary. Diagonal blocks should already be identities after previous step
-    L_block = L.view(m, b, m, b).permute(0, 2, 1, 3)
+    L_block = L.view(m, b, m, b).permute(0, 2, 1,3)
     dr = torch.arange(m, device = L.device)
     L_block[dr, dr] = torch.eye(b, device = L.device, dtype = L.dtype)
 
@@ -531,7 +780,7 @@ def ldlq(
 
         buf_size_k = max(quant_args.get("buf_size_k", 128), 16)
         assert buf_size_k % 16 == 0
-        assert size_n % buf_size_k == 0
+        assert size_k % buf_size_k == 0
 
         p_row = 0
 
@@ -564,7 +813,8 @@ def ldlq(
 
                 # Input tiles for quantization
                 compensation_term = b_prod_cache[bi:bj]
-                compensation_term.addmm_(bb_L.T, bb_err,  alpha = 1.0, beta = 1.0)
+                if bj < buf_size_k:     # nothing quantized yet in this span for the first block row
+                    compensation_term.addmm_(bb_L.T, bb_err,  alpha = 1.0, beta = 1.0)
                 rows = b_weight[bi:bj] + compensation_term
 
                 tiles = rows.reshape(16, tiles_n, 16).permute(1, 0, 2).reshape(tiles_n, 256)
@@ -594,13 +844,104 @@ def ldlq(
                 encoded[i // 16 : j // 16] = b_encoded.to(buffer_device)
 
             # Cache error term for the rest of the matrix
-            b_err = b_weight - b_weight_q
-            prod_cache.addmm_(b_L.T, b_err, alpha = 1.0, beta = 1.0)
+            # (only the rows above this span are read again)
+            if i > 0:
+                b_err = b_weight - b_weight_q
+                prod_cache[:i].addmm_(b_L[:, :i].T, b_err, alpha = 1.0, beta = 1.0)
 
         for device in devices:
             torch.cuda.synchronize(device)
 
     return weight_q, encoded
+
+
+def ldlq_2hess(
+    weight: torch.Tensor,
+    L_in: torch.Tensor,
+    L_out: torch.Tensor,
+    quant_args: dict,
+    pb: ProgressBar | None = None
+):
+    """
+    LDLQ with error feedback along both axes, for a Kronecker-factored Hessian H ~ H_out (x) H_in (YAQA, Tseng et al.
+    2025). Objective tr(E^T H_in E H_out) with E = W - Q, shape (k, n); L_in (k, k) and L_out (n, n) are the block-16
+    LDL factors (zero diagonal, as for ldlq()). The 16x16 tiles are quantized along anti-diagonals from the far corner,
+    every tile of a diagonal being independent given the earlier ones. With L' = I + L the input of tile (a, c) is
+
+        W[a, c] + (L_in'^T E L_out')[a, c],     E restricted to the tiles already quantized
+
+    kept as a running matrix F that receives one rank-(16 * tiles) update per diagonal:
+    F += L_in'[rows, :]^T . blockdiag(dE) . L_out'[cols, :]
+
+    :return:
+        tuple, as ldlq(): quantized weight (k, n), indices (k // 16, n // 16, 256)
+    """
+    devices = quant_args["devices"]
+    for device in devices:
+        torch.cuda.synchronize(device)
+    main_stream = get_quant_stream(devices[0])
+    with torch.cuda.stream(main_stream):
+        device = L_in.device
+        weight = weight.to(device)
+        size_k, size_n = weight.shape
+        assert size_k % 16 == 0 and size_n % 16 == 0
+        tiles_k, tiles_n = size_k // 16, size_n // 16
+
+        Lk = L_in.clone(); Lk.diagonal().fill_(1.0)      # unit lower triangular
+        Ln = L_out.clone(); Ln.diagonal().fill_(1.0)
+        F = torch.zeros((size_k, size_n), dtype = torch.float, device = device)
+        weight_q = torch.zeros_like(weight)
+        encoded = torch.zeros((tiles_k, tiles_n, 256), dtype = torch.short, device = device)
+        W4 = weight.view(tiles_k, 16, tiles_n, 16)
+        Q4 = weight_q.view(tiles_k, 16, tiles_n, 16)
+        F4 = F.view(tiles_k, 16, tiles_n, 16)
+        perm, perm_i = tensor_core_perm(device), tensor_core_perm_i(device)
+        ar16 = torch.arange(16, device = device)
+
+        steps = tiles_k + tiles_n - 1
+        for step, s in enumerate(range(steps - 1, -1, -1)):
+            a = torch.arange(max(0, s - (tiles_n - 1)), min(tiles_k - 1, s) + 1, device = device)
+            c = s - a
+            tiles = (W4[a, :, c, :] + F4[a, :, c, :]).reshape(-1, 256)             # (T, 16, 16) row major
+            quant_w, quant_i = quantize_tiles_multigpu(tiles[:, perm].contiguous(), quant_args)
+            quant_w = quant_w[:, perm_i].view(-1, 16, 16)
+            Q4[a, :, c, :] = quant_w
+            encoded[a, c] = quant_i
+            if s > 0:
+                dE = W4[a, :, c, :] - quant_w                                           # (T, 16, 16)
+                rows = (a.unsqueeze(1) * 16 + ar16).flatten()                           # (16 T,)
+                cols = (c.unsqueeze(1) * 16 + ar16)                                     # (T, 16)
+                # Only tiles above and to the left can still be pending: restrict the update to that corner
+                k_hi = int(a.max().item()) * 16 + 16
+                n_hi = int(c.max().item()) * 16 + 16
+                right = torch.bmm(dE, Ln[cols][:, :, :n_hi])                            # (T, 16, n_hi)
+                F[:k_hi, :n_hi].addmm_(Lk[rows, :k_hi].T, right.reshape(-1, n_hi))
+            if pb and step % 4 == 0:
+                pb.update(min(tiles_k, step * tiles_k // steps))
+
+        for device in devices:
+            torch.cuda.synchronize(device)
+
+    return weight_q, encoded
+
+
+def prepare_H_out(H_out: torch.Tensor, sv: torch.Tensor, quant_args: dict, verbose: bool, device):
+    """
+    Output-side Hessian factor in the quantizer's rotated basis, with its block LDL factor. The rotated weight relates
+    to the original by E_o = S_u P_k E_r P_n S_v, so tr(E_o^T H_in E_o H_out) = tr(E_r^T [..] E_r [P_n S_v H_out S_v P_n]):
+    the full output scale vector sv (signs and channel scales) goes into the transform.
+    """
+    Ho = H_out.to(device, torch.float).clone()
+    s = sv.flatten().to(device, torch.float)
+    Ho *= s.unsqueeze(0)
+    Ho *= s.unsqueeze(1)
+    blockwise_preapply_had_r_(Ho, had_n)
+    blockwise_preapply_had_l_(Ho, had_n)
+    Ho /= Ho.diagonal().mean().clamp_min(1e-30)
+    Ho.diagonal().add_(quant_args.get("sigma_reg_out", quant_args.get("sigma_reg", 0.025)))
+    L_out, Ho = block_ldl(Ho, 16, quant_args, verbose, debug_info = {"key": f"{quant_args.get('key')}.out", "sv": sv})
+    L_out.diagonal().fill_(0.0)
+    return L_out.to(device), Ho.to(device)
 
 
 def fallback_quant(
@@ -723,20 +1064,40 @@ def fallback_quant(
 
 def block_trace(A, B, block_size = 1024):
     """
-    Compute trace(A.T @ B @ A). Uses a single GEMM + dot when it fits in memory (2.4x-3.5x faster
-    than column-blocked einsum), falling back to column blocks on OOM for very large matrices.
+    Compute trace(A.T @ B @ A) in column blocks of B to bound the temporary
     """
     try:
+        # trace(A^T B A) = sum((B @ A) * A) for symmetric B, in one GEMM
         return ((B @ A) * A).sum().item()
     except torch.OutOfMemoryError:
-        total = 0.0
-        for j_start in range(0, B.shape[1], block_size):
-            j_end = min(j_start + block_size, B.shape[1])
-            B_block = B[:, j_start:j_end]
-            A_j_block = A[j_start:j_end, :]
-            partial = torch.einsum("ik,ij,jk->", A, B_block, A_j_block)
-            total += partial.item()
-        return total
+        pass
+    total = 0.0
+    for j_start in range(0, B.shape[1], block_size):
+        j_end = min(j_start + block_size, B.shape[1])
+        B_block = B[:, j_start:j_end]
+        A_j_block = A[j_start:j_end, :]
+        partial = torch.einsum("ik,ij,jk->", A, B_block, A_j_block)
+        total += partial.item()
+    return total
+
+
+def block_trace_pair_streamed(W, Q, H, device, col_block = 8192):
+    """
+    Compute (trace(E.T @ H @ E), trace(W.T @ H @ W)) with E = W - Q, streaming column blocks of W and Q
+    to the device. Each column of W contributes independently to the trace, so this matches
+    block_trace(W - Q, H), block_trace(W, H) without materializing a full-size error tensor on the host
+    or moving full-size copies of W and E to the device.
+    """
+    num = 0.0
+    den = 0.0
+    for c_start in range(0, W.shape[1], col_block):
+        c_end = min(c_start + col_block, W.shape[1])
+        Wb = W[:, c_start:c_end].to(device)
+        Eb = Wb - Q[:, c_start:c_end].to(device)
+        num += block_trace(Eb, H)
+        den += block_trace(Wb, H)
+        del Wb, Eb
+    return num, den
 
 
 def ldlq_batched(
@@ -785,8 +1146,8 @@ def ldlq_batched(
         perm_i = tensor_core_perm_i(device)
 
         prod_cache = torch.zeros((B, size_k, size_n), dtype = torch.float, device = device)
-        weight_q = torch.zeros_like(weights)
-        encoded = torch.zeros((B, tiles_k, tiles_n, 256), dtype = torch.short, device = device)
+        weight_q = torch.empty_like(weights)
+        encoded = torch.empty((B, tiles_k, tiles_n, 256), dtype = torch.short, device = device)
 
         for j in range(size_k, 0, -buf_size_k):
             i = j - buf_size_k
@@ -803,7 +1164,10 @@ def ldlq_batched(
 
                 # Input tiles for quantization; out-of-place equivalent of ldlq()'s in-place accumulation
                 # (the mutated prod_cache rows are never read again there)
-                compensation = torch.baddbmm(prod_cache[:, gi:gj], bb_L.transpose(1, 2), bb_err)
+                if gj < j:
+                    compensation = torch.baddbmm(prod_cache[:, gi:gj], bb_L.transpose(1, 2), bb_err)
+                else:   # first block row of the span: nothing quantized in it yet
+                    compensation = prod_cache[:, gi:gj]
                 rows = weights[:, gi:gj] + compensation
 
                 tiles = rows.reshape(B, 16, tiles_n, 16).permute(0, 2, 1, 3).reshape(B * tiles_n, 256)
@@ -821,8 +1185,10 @@ def ldlq_batched(
                     pb.update(p_row)
 
             # Cache error term for the rest of the matrices
-            b_err = weights[:, i:j] - weight_q[:, i:j]
-            prod_cache.baddbmm_(Ls[:, i:j].transpose(1, 2), b_err)
+            # (only the rows above this span are read again)
+            if i > 0:
+                b_err = weights[:, i:j] - weight_q[:, i:j]
+                prod_cache[:, :i].baddbmm_(Ls[:, i:j, :i].transpose(1, 2), b_err)
 
         for device in devices:
             torch.cuda.synchronize(device)
@@ -830,23 +1196,43 @@ def ldlq_batched(
     return weight_q, encoded
 
 
+# One lock per Hessian instead of a global one: tensors with different H_data finalize in parallel on
+# different device threads, tensors sharing H_data still serialize (the first one finalizes, the rest reuse)
 _H_data_locks_mutex = threading.Lock()
 
 def _get_H_data_lock(H_data: dict) -> threading.Lock:
-    lock = H_data.get("_lock")
-    if lock is None:
-        with _H_data_locks_mutex:
-            lock = H_data.get("_lock")
-            if lock is None:
-                lock = threading.Lock()
-                H_data["_lock"] = lock
-    return lock
+    with _H_data_locks_mutex:
+        lock = H_data.get("_lock")
+        if lock is None:
+            lock = threading.Lock()
+            H_data["_lock"] = lock
+        return lock
 
 
 def _make_gen(quant_args: dict, device) -> torch.Generator | None:
+    """Per-call generator seeded like torch.manual_seed(seed) would seed the device's default generator, without
+    touching global RNG state that concurrent device threads share. None (global RNG) if no seed is given"""
     if "seed" in quant_args:
         return torch.Generator(device = device).manual_seed(quant_args["seed"])
     return None
+
+
+def _random_signs(n: int, device, quant_args: dict, generator: torch.Generator | None = None) -> torch.Tensor:
+    """+-1 floats. Continues `generator` if it lives on `device`, else starts a fresh seeded stream there"""
+    device = torch.device(device)
+    if generator is None or generator.device != device:
+        generator = _make_gen(quant_args, device)
+    return (torch.randn(n, device = device, generator = generator).sign() + 1e-5).sign().to(torch.float)
+
+
+def _rotate_H_inplace(H: torch.Tensor, su: torch.Tensor) -> torch.Tensor:
+    """Apply finalize_capture_H's input transform P (S H S) P^T in place"""
+    s = su.view(-1, 1).to(H.device)
+    H *= s.T
+    blockwise_preapply_had_r_(H, had_k)
+    H *= s
+    blockwise_preapply_had_l_(H, had_k)
+    return H
 
 
 def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool, generator: torch.Generator | None = None):
@@ -857,27 +1243,61 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool, generator:
             H_data["finalized"] = True
             H_data["diag"] = None
             H_data["q_fallback"] = True
+            H_data["rotated"] = False
 
             H = H_data["H"]
             k = H.shape[0]
-            gen = generator if generator is not None else _make_gen(quant_args, H_data["device"])
-            su = (torch.randn(k, device = H_data["device"], generator = gen).sign() + 1e-5).sign().to(torch.float).unsqueeze(1)
+            su = _random_signs(k, H_data["device"], quant_args, generator).unsqueeze(1)
             H_data["su"] = su
 
             return True, None, None, su, None
 
-        # Unswap H
+        # Unswap H, and reconstruct the square matrix from the capture's block-packed upper triangle
         if "H_swap_device" in H_data:
             H_data["H"] = H_data["H"].to(H_data["H_swap_device"])
             del H_data["H_swap_device"]
+        if H_data.get("packed"):
+            H_data["H"] = unpack(H_data["H"], H_data["n"])
+            H_data["packed"] = False
+
+        def _factor(H_in: torch.Tensor):
+            if H_in.is_cuda:
+                load_linalg(H_in.device)   # first linalg call of the process must not race between threads
+            L_out, H_out = block_ldl(H_in, 16, quant_args, verbose, debug_info = {
+                "key": H_data.get("first_key"),
+                "count": H_data.get("count"),
+                "num_total": H_data.get("num_total"),
+                "inf_nan": H_data.get("inf_nan"),
+                "su": H_data["su"],
+            })
+            L_out.diagonal().zero_()
+            return L_out, H_out
 
         H = H_data["H"]
         if H_data["finalized"]:
-            return H_data["q_fallback"], H, H_data["L"], H_data["su"], H_data["diag"]
+            if not H_data["q_fallback"] and not quant_args.get("scaled_hessian") and H_data["L"] is None:
+                target_dev = H_data.get("device", H.device)
+                if not H_data.get("rotated", True):
+                    # Clone before rotating so any cached ("H_orig", dev) alias in dev_cache stays untouched
+                    H = H.to(target_dev).float().clone()
+                    _rotate_H_inplace(H, H_data["su"])
+                    H_data["rotated"] = True
+                    dc = H_data.get("dev_cache")
+                    if dc is not None:
+                        for dk in [k_ for k_ in list(dc) if k_[0] in ("H", "H_rot")]:
+                            del dc[dk]
+                else:
+                    H = H.to(target_dev).float()
+                L, H = _factor(H)
+                H_data["L"] = L
+                if not NO_SWAP:
+                    H = H.cpu()
+                H_data["H"] = H
+            return H_data["q_fallback"], H_data["H"], H_data["L"], H_data["su"], H_data["diag"]
 
         # Mean of samples summed up during forward pass
         # Switch to uncalibrated fallback if no input activations or diagonal is too small (few activations)
-        count = H_data["count"]
+        count = resolve_H_count(H_data)
         if count == 0:
             q_fallback = True
             diag_mean = 0.0
@@ -910,37 +1330,23 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool, generator:
 
         # Random sign flips for input channel, fixed for the first linear layer to quantize with this H
         k = H.shape[0]
-        if "forced_su" in H_data:
-            su = H_data["forced_su"].to(H.device)
-        else:
-            gen = generator if generator is not None else _make_gen(quant_args, H.device)
-            su = (torch.randn(k, device = H.device, generator = gen).sign() + 1e-5).sign().to(torch.float).unsqueeze(1)
+        su = _random_signs(k, H.device, quant_args, generator).unsqueeze(1)
         H_data["su"] = su
 
-        # Input had
-        H *= su.T
-        blockwise_preapply_had_r_(H, had_k)
-        H *= su
-        blockwise_preapply_had_l_(H, had_k)
-
-        # Get block LDL decomposition of H, zero diagonal
-        if q_fallback:
+        # Get block LDL decomposition of H, zero diagonal. With scaled Hessians every tensor factors its
+        # own copy after regularize (see scaled_ldl), so leave H unrotated and skip the round-trip
+        if q_fallback or quant_args.get("scaled_hessian"):
             L = None
+            H_data["rotated"] = False
         else:
-            L, H = block_ldl(H, 16, quant_args, verbose, debug_info = {
-                "key": H_data.get("first_key"),
-                "count": H_data.get("count"),
-                "num_total": H_data.get("num_total"),
-                "inf_nan": H_data.get("inf_nan"),
-                "su": su,
-            })
-            dr = torch.arange(k)
-            L[dr, dr] = 0
+            _rotate_H_inplace(H, su)
+            L, H = _factor(H)
+            H_data["rotated"] = True
 
         H_data["L"] = L
 
         # H is no longer needed except to compute proxy error so move to CPU
-        if H.is_cuda:
+        if not NO_SWAP:
             H = H.cpu()
         H_data["H"] = H
 
@@ -955,9 +1361,13 @@ def pack_trellis(encoded: torch.Tensor, quant_args: dict) -> torch.Tensor:
     shape = encoded.shape
     assert len(shape) == 3 and shape[2] == 256
     assert encoded.dtype == torch.int16
-    packed_shape = (shape[0], shape[1], 256 * K // 16)
+    packed_shape = (shape[0], shape[1], trellis_words(K))
     packed = torch.zeros(packed_shape, dtype = torch.int16, device = encoded.device)
-    ext.pack_trellis(packed, encoded.contiguous(), K)
+    fk = frac_k(K)
+    if fk is not None:
+        ext.pack_trellis_frac(packed, encoded.contiguous(), fk[0], fk[1])
+    else:
+        ext.pack_trellis(packed, encoded.contiguous(), K)
     # unpacked = torch.zeros_like(encoded)
     # ext.unpack_trellis(unpacked, packed, K)
     # assert torch.equal(unpacked, encoded)
@@ -970,6 +1380,18 @@ def pack_signs(signs: torch.Tensor, quant_args: dict) -> torch.Tensor:
     packed = torch.zeros(signs.shape[0] // 16, dtype = torch.int16, device = signs.device)
     ext.pack_signs(packed, signs)
     return packed
+
+
+# LDLQ error feedback inflates the tiles the quantizer actually sees relative to the regularized
+# weight (accumulated compensation grows along the recursion). Mean stream RMS over the recursion
+# relative to the first block, measured on Qwen3-8B (q/up/down, layer 10): K=1 1.06-1.10, 1.5
+# 1.03-1.05, 2 1.01-1.02, 2.5 ~1.01, 3 ~1.005, >= 4 ~1.0. The global scale search runs on the
+# pre-feedback weight, so its sample tiles are inflated by the expected drift and the scale it
+# picks lands the recursion's mean input at the codebook's operating point
+LDLQ_DRIFT = {1: 1.08, 1.5: 1.035, 2: 1.018, 2.5: 1.009, 3: 1.004}
+
+def ldlq_drift(K) -> float:
+    return LDLQ_DRIFT.get(float(K), 1.0)
 
 
 def sample_scale_tiles(weight_r: torch.Tensor, width: int = 3) -> torch.Tensor:
@@ -1000,6 +1422,46 @@ def sample_scale_tiles(weight_r: torch.Tensor, width: int = 3) -> torch.Tensor:
 
     tiles = w4[torch.cat((kk, xk)), :, torch.cat((nn, xn)), :].reshape(-1, 256)
     return tiles[:, tensor_core_perm(device)].contiguous()
+
+
+# Optimal global scale g* of unit-variance Gaussian tiles per (codebook, K), measured on the exact codebooks.
+# mul1's states have std 0.8043x of the others', so its optimum sits well below theirs (a prior borrowed from
+# 3INST/MCG would put it outside the search grid and force the full search for every tensor)
+# Keyed by round(2 * K), so half-integer rates have entries too. K = 6..8 and the half rates were measured through
+# the full pipeline (rotated Gaussian weights, full search, mean over 18 tensors); the spread between tensors is
+# about +-0.02 (K <= 4) to +-0.08 (K = 8), inside the +-0.15 warm-start grid
+G_SCALE_PRIORS = {
+    0: {2: 1.170, 4: 0.986, 6: 0.958, 8: 0.887, 10: 0.840, 12: 0.797, 14: 0.744, 16: 0.710},   # 3INST
+    1: {2: 1.129, 4: 0.977, 6: 0.923, 8: 0.909, 10: 0.827, 12: 0.795, 14: 0.742, 16: 0.707},   # MCG
+    2: {2: 0.932, 3: 0.797, 4: 0.787, 5: 0.762, 6: 0.746, 7: 0.738, 8: 0.712, 10: 0.699,
+        12: 0.663, 14: 0.630, 16: 0.598},                                                      # mul1
+}
+
+
+# Tensors searched / sent to the full search by the warm-started path (diagnostics only)
+G_SCALE_STATS = {"searches": 0, "fallbacks": 0}
+
+
+def _default_fast_g_scale() -> bool:
+    val = os.environ.get("EXL3_FAST_G_SCALE")
+    if val is None or val == "":
+        return False
+    low = val.strip().lower()
+    if low in ("1", "true", "yes"):
+        return True
+    if low in ("0", "false", "no"):
+        return False
+    raise ValueError(f"EXL3_FAST_G_SCALE must be 0/1/true/false, got {val!r}")
+
+
+def _default_refit_rounds() -> int:
+    val = os.environ.get("EXL3_REFIT_ROUNDS")
+    if val is None or val == "":
+        return 2
+    r = int(val)
+    if r < 0:
+        raise ValueError(f"EXL3_REFIT_ROUNDS must be >= 0, got {val!r}")
+    return r
 
 
 def g_scale_search_batch(
@@ -1039,39 +1501,59 @@ def g_scale_search_batch(
             i = j
         return out
 
-    # Fast warm-started path: when fast_g_scale is enabled (default), try a 5-point fine grid directly
-    # around the K-specific prior (or shared_in g if available). Any tensor whose minimum hits a boundary
-    # (index 0 or 4) falls back automatically to the full 10-point coarse + 5-point fine grid.
+    # Warm-started path: a fine grid around the (codebook, K) prior on the full sample. Tensors whose minimum lands
+    # on the edge of that grid fall back to the full coarse + fine search below
     step = 0.075
-    use_fast = quant_args.get("fast_g_scale", True)
-    _sh = quant_args.get("shared_in")
-    prior = (_sh["g"] if (_sh is not None and _sh.get("g") is not None)
-             else {2: 0.98, 3: 0.94, 4: 1.00}.get(quant_args.get("K"), None))
+    def refine(grid, mse_list, mse_t, best):
+        y0, y1, y2 = mse_list[best - 1], mse_list[best], mse_list[best + 1]
+        denom = y0 - 2.0 * y1 + y2
+        offset = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom if denom > 0 else 0.0))
+        return max(grid[best] + offset * step, 0.01), mse_t[best]
 
-    if use_fast and prior is not None:
-        fine_grid = [prior + step * (i - 2) for i in range(5)]
-        pairs_fast = [(t, s) for t in range(n_t) for s in fine_grid]
-        mse_fast = eval_pairs(pairs_fast, samples).view(n_t, 5)
-        mse_fast_h = mse_fast.tolist()
+    prior = None
+    if quant_args.get("fast_g_scale", _default_fast_g_scale()) and not quant_args.get("_g_scale_full"):
+        k2 = round(2.0 * float(quant_args["K"]))
+        if abs(k2 - 2.0 * float(quant_args["K"])) < 1e-6:
+            mcg, mul1 = quant_codebook(quant_args)
+            prior = G_SCALE_PRIORS.get(2 if mul1 else 1 if mcg else 0, {}).get(k2)
+    if prior is not None:
+        # Three points around the prior; only a tensor whose minimum lands on the edge of those pays one more point (on
+        # that side), after which it has the same bracket a five-point grid gives it. Minimum still on the edge of that
+        # bracket: full search below
+        grid3 = [prior - step, prior, prior + step]
+        mse3 = eval_pairs([(t, g) for t in range(n_t) for g in grid3], samples).view(n_t, 3)
+        mse3_h = mse3.tolist()
+
         results: list = [None] * n_t
-        fallback_ts = []
+        edge = []
         for t in range(n_t):
-            best = min(range(5), key = lambda i: mse_fast_h[t][i])
-            if 0 < best < 4:
-                y0, y1, y2 = mse_fast_h[t][best - 1], mse_fast_h[t][best], mse_fast_h[t][best + 1]
-                denom = y0 - 2.0 * y1 + y2
-                offset = 0.5 * (y0 - y2) / denom if denom > 0 else 0.0
-                offset = max(-0.5, min(0.5, offset))
-                best_scale = max(fine_grid[best] + offset * step, 0.01)
-                results[t] = (best_scale, mse_fast[t, best])
+            best = min(range(3), key = lambda i: mse3_h[t][i])
+            if best == 1:
+                results[t] = refine(grid3, mse3_h[t], mse3[t], 1)
             else:
-                fallback_ts.append(t)
-        if not fallback_ts:
+                edge.append((t, best))
+        fallback = []
+        if edge:
+            extra = [prior - 2 * step if best == 0 else prior + 2 * step for _, best in edge]
+            mse_x = eval_pairs([(t, g) for (t, _), g in zip(edge, extra)], samples)
+            mse_x_h = mse_x.tolist()
+            for (t, best), g, mx, mx_h in zip(edge, extra, mse_x, mse_x_h):
+                if best == 0:
+                    grid4, m4_h, m4_t = [g] + grid3, [mx_h] + mse3_h[t], [mx] + list(mse3[t])
+                else:
+                    grid4, m4_h, m4_t = grid3 + [g], mse3_h[t] + [mx_h], list(mse3[t]) + [mx]
+                b4 = min(range(4), key = lambda i: m4_h[i])
+                if 0 < b4 < 3:
+                    results[t] = refine(grid4, m4_h, m4_t, b4)
+                else:
+                    fallback.append(t)
+        G_SCALE_STATS["fallbacks"] += len(fallback)
+        G_SCALE_STATS["searches"] += n_t
+        if not fallback:
             return results
-        # Fallback to full coarse+fine search only for boundary-hitting tensors
-        fb_samples = [samples[t] for t in fallback_ts]
-        fb_qa = dict(quant_args); fb_qa["fast_g_scale"] = False
-        for t, res in zip(fallback_ts, g_scale_search_batch(fb_samples, fb_qa)):
+        fb_args = dict(quant_args)
+        fb_args["_g_scale_full"] = True
+        for t, res in zip(fallback, g_scale_search_batch([samples[t] for t in fallback], fb_args)):
             results[t] = res
         return results
 
@@ -1091,15 +1573,11 @@ def g_scale_search_batch(
     results = []
     for t in range(n_t):
         best = min(range(5), key = lambda i: mse2_h[t][i])
-        if 0 < best < 4:
-            y0, y1, y2 = mse2_h[t][best - 1], mse2_h[t][best], mse2_h[t][best + 1]
-            denom = y0 - 2.0 * y1 + y2
-            offset = 0.5 * (y0 - y2) / denom if denom > 0 else 0.0
-            offset = max(-0.5, min(0.5, offset))
-        else:
-            offset = 0.0
-        best_scale = max(fine[t][best] + offset * step, 0.01)
-        results.append((best_scale, mse2[t, best]))
+        results.append(
+            refine(fine[t], mse2_h[t], mse2[t], best)
+            if 0 < best < 4
+            else (max(fine[t][best], 0.01), mse2[t, best])
+        )
     return results
 
 
@@ -1118,6 +1596,7 @@ def g_scale_gss(
     # TODO: Figure out why Torch always initializes cuda:0 when exiting this CM, even when it's not used
     with torch.cuda.stream(main_stream):
         tiles = sample_scale_tiles(weight_r, width)
+        tiles *= ldlq_drift(quant_args["K"])
         if pb:
             pb.update(50)
         best_scale, best_mse = g_scale_search_batch([tiles], quant_args)[0]
@@ -1183,6 +1662,68 @@ def block_nmse(x: torch.Tensor, y: torch.Tensor, dim: int = 0, blocksize: int = 
     return diff_sq.item() / (sq.item() + 1e-20)
 
 
+def out_scales_ratio(out_channel_scales: torch.Tensor, out_sensitivity: torch.Tensor) -> float | None:
+    """
+    Predicted loss with output channel scales relative to the loss without them.
+
+    Quantization error is uniform in the rotated domain, so the scales don't change how much error there is but
+    where it lands: with scales every output channel gets the same relative error (error energy proportional to
+    the channel's energy), without them the same absolute error. For a per-channel sensitivity s (loss per unit
+    of error energy) and channel energy e, the ratio of the two losses is E[s * e] / (E[s] * E[e]): below one
+    when the sensitive channels are the low-energy ones, above one when they are the high-energy ones.
+
+    Returns None when the sensitivity carries no information (wrong size, non-finite or all zero)
+    """
+    e = out_channel_scales.flatten().double().square()
+    s = out_sensitivity.flatten().to(e.device).double()
+    if s.shape[0] > e.shape[0]:
+        s = s[:e.shape[0]]
+    elif s.shape[0] < e.shape[0]:
+        s = F.pad(s, (0, e.shape[0] - s.shape[0]))
+    den = s.mean() * e.mean()
+    if not torch.isfinite(s).all() or not torch.isfinite(den) or den.item() <= 0.0:
+        return None
+    return ((s * e).mean() / den).item()
+
+
+# In auto mode, output scales are dropped for tensors whose sensitivity predicts a loss above this with them,
+# relative to without
+out_scales_max_ratio = 1.05
+
+# Added to the mean-normalized sensitivity when scales are derived from it, so channels the estimate saw
+# nothing of don't take scales without bound
+out_sensitivity_floor = 0.02
+
+
+def sensitivity_out_scales(out_channel_scales: torch.Tensor, out_sensitivity: torch.Tensor) -> torch.Tensor | None:
+    """
+    Output channel scales that minimize the predicted loss for a per-channel sensitivity.
+
+    With scale t on a channel its error energy is proportional to t^2, and the total error in the rotated domain
+    to sum(sigma^2 / t^2) for channel RMS sigma. For sensitivity s (loss per unit of error energy) the loss
+    (sum s t^2) (sum sigma^2 / t^2) is minimal at t ~ (sigma^2 / s)^(1/4). Plain output scales, t = sigma, are
+    that optimum for s ~ 1 / sigma^2.
+
+    out_channel_scales: the plain scales (channel RMS), (1, n). Returns the scales in the same shape, mean one over
+    the nonzero channels, or None when the sensitivity carries no information (wrong size, non-finite or all zero)
+    """
+    sigma = out_channel_scales.flatten().double()
+    s = out_sensitivity.flatten().to(sigma.device).double()
+    if s.shape[0] > sigma.shape[0] or not torch.isfinite(s).all():
+        return None
+    s = s.clamp(min = 0.0)
+    mean = s.mean().item()
+    if mean <= 0.0:
+        return None
+    # Channels past the sensitivity's length are padding
+    s = F.pad(s / mean, (0, sigma.shape[0] - s.shape[0]), value = 1.0) + out_sensitivity_floor
+    t = (sigma.square() / s).pow(0.25)
+    live = t > 0
+    if not live.any():
+        return None
+    return (t / t[live].mean()).to(out_channel_scales.dtype).view_as(out_channel_scales)
+
+
 def regularize(
     weight: torch.Tensor,
     su: torch.Tensor,
@@ -1201,8 +1742,17 @@ def regularize(
     matrix, applies blockwise Hadamard transforms, and optionally searches for a global scale that minimizes sample
     quantization error. It returns the transformed weight plus the scale metadata needed to reconstruct the original
     linear layer behavior after quantization.
+
+    Output-channel scaling is forced on or off by quant_args["apply_out_scales"] (True/False). With None (auto)
+    it is on, except for tensors that come with a per-channel output sensitivity in quant_args["out_sensitivity"]
+    (gate and up projections of gated MLPs, see modules/mlp.py) and whose sensitive channels are the high-energy
+    ones (see out_scales_ratio).
+
+    A tensor that comes with the diagonal of its output-side Hessian in quant_args["out_hessian_diag"] takes its
+    scales from that instead (see sensitivity_out_scales), and quant_args["out_scales_hessian"] reports it
     """
     force_out_scales = quant_args["apply_out_scales"]
+    quant_args["out_scales_hessian"] = False
 
     # dist_ref = torch.empty((512,), dtype = torch.float, device = weight.device)
     # dist_r = torch.empty_like(dist_ref)
@@ -1213,28 +1763,7 @@ def regularize(
              F.kl_div((h2 + eps).log(), m, reduction = "sum")
         return js / 2
 
-    # From experiments, it seems the deciding factor in when scaling output channels is beneficial is when
-    # the input to the linear layer is very irregular. After some testing, set the cutoff at 15% of the RMS sum
-    # on 2% of the channels
-    # TODO: More science
-    if not q_fallback and H_diag is not None:
-        diag = H_diag.sqrt()
-        diag, _ = torch.sort(diag, descending = True)
-        cutoff = diag.shape[0] // 50
-        skew_factor = diag[:cutoff].sum() / diag.sum()
-        if verbose:
-            print(f"     - input state skew: {skew_factor.item():.6f}")
-
-        if force_out_scales is None:
-            apply_out_scales = skew_factor.item() < 0.15
-        else:
-            apply_out_scales = force_out_scales
-
-    else:
-        apply_out_scales = True if force_out_scales is None else force_out_scales
-
-    if q_fallback:
-        apply_out_scales = force_out_scales
+    apply_out_scales = True if force_out_scales is None else force_out_scales
 
     # Apply output scales
     out_channel_scales = block_rms(weight, dim = 0, keepdim = True)
@@ -1242,6 +1771,24 @@ def regularize(
     if mean > 1e-30:
         out_channel_scales /= mean
         quant_args["zeros"] = False
+
+        out_hessian_diag = quant_args.get("out_hessian_diag")
+        out_sensitivity = quant_args.get("out_sensitivity")
+        hessian_scales = None
+        if out_hessian_diag is not None and force_out_scales is None and not q_fallback:
+            hessian_scales = sensitivity_out_scales(out_channel_scales, out_hessian_diag)
+        if hessian_scales is not None:
+            ratio = out_scales_ratio(out_channel_scales, out_hessian_diag)
+            if verbose and ratio is not None:
+                print(f"     - out scales loss ratio: {ratio:.6f} (output Hessian)")
+            out_channel_scales = hessian_scales
+            quant_args["out_scales_hessian"] = True
+        elif out_sensitivity is not None and not q_fallback:
+            ratio = out_scales_ratio(out_channel_scales, out_sensitivity)
+            if verbose and ratio is not None:
+                print(f"     - out scales loss ratio: {ratio:.6f}")
+            if force_out_scales is None and ratio is not None:
+                apply_out_scales = ratio <= out_scales_max_ratio
     else:
         quant_args["zeros"] = True
         if force_out_scales is not None:
@@ -1268,30 +1815,18 @@ def regularize(
     # Input sign flips and scales
     in_channel_scales = block_rms(weight, dim = 1, keepdim = True)
     in_channel_scales[in_channel_scales.abs() < 1e-30] = 0.1
-    _sh = quant_args.get("shared_in")
-    if _sh is not None:
-        in_channel_scales = _sh["scale"].to(weight.device).view(in_channel_scales.shape)
     su = (su * in_channel_scales / (-codebook_scale) + 1e-10).float()  # mustn't be inplace
     weight /= su
     blockwise_preapply_had_l_(weight, had_k)
 
     # Determine best scale for matrix by test quantizing a sample of tiles along a wrapped diagonal
-    if _sh is not None and _sh.get("g") is not None:
-        # Shared input transform: suh = su / g_shared (identical for all experts of the layer); the per-matrix
-        # global scale g_e still applies to the weight, and its ratio g_shared / g_e is folded into the output
-        # scales: W = diag(su/g_sh) . T(g_e W_r) . diag(sv g_sh/g_e) reconstructs exactly what diag(su/g_e) .
-        # T(g_e W_r) . diag(sv) would (the transform T is linear). Batched path: g_e is applied by the caller.
-        g_scale = g_scale_gss(weight, False, quant_args, pb = pb)[0] if not skip_g_scale else 1.0
-        weight *= g_scale
-        su = su / _sh["g"]
-        sv = sv * (_sh["g"] / g_scale)
+    if not skip_g_scale:
+        g_scale, mse_scale = g_scale_gss(weight, False, quant_args, pb = pb)
     else:
-        if not skip_g_scale:
-            g_scale, mse_scale = g_scale_gss(weight, False, quant_args, pb = pb)
-        else:
-            g_scale = 1.0
-        weight *= g_scale
-        su /= g_scale
+        g_scale = 1.0
+        mse_scale = None
+    weight *= g_scale
+    su /= g_scale
 
     # ext.test_distribution(weight_os, dist_r, dist_ref, -3.8, 3.8)
     # js_os = jsd(dist_r, dist_ref)
@@ -1299,10 +1834,228 @@ def regularize(
     if verbose:
         print(f"     - su/sv std: {su.std().item():.6f}   {sv.std().item():.6f}")
         print(f"     - global scale: {g_scale:.6f}")
-        print(f"     - sample mse: {mse_scale.item():.6f}")
+        if mse_scale is not None: print(f"     - sample mse: {mse_scale.item():.6f}")
         print(f"     - apply_out_scales: {str(apply_out_scales)}")
 
     return apply_out_scales, weight, g_scale, su, sv
+
+
+def unrotate_H(H_rot: torch.Tensor, su_signs: torch.Tensor) -> torch.Tensor:
+    """Undo finalize_capture_H's input transform on the (damped) Hessian: H_rot = P (S H S) P^T with
+    the blockwise 128-Hadamard P (its own inverse) and the sign flips S"""
+    H = H_rot.float().clone()
+    blockwise_preapply_had_r_(H, had_k)
+    blockwise_preapply_had_l_(H, had_k)
+    s = su_signs.flatten().sign().float().to(H.device)
+    H *= s.unsqueeze(0)
+    H *= s.unsqueeze(1)
+    return H
+
+
+# Torch loads its CUDA linalg library on the first linalg call of the process and swaps the dispatch
+# stubs while doing so; two threads making that first call together fail with "lazy wrapper should
+# be called at most once". finalize_capture_H's factorization runs under its mutex, but scaled_ldl
+# runs on the device worker threads, so the library is loaded once under a lock before they start
+_linalg_load_lock = threading.Lock()
+_linalg_loaded = False
+
+def load_linalg(device):
+    global _linalg_loaded
+    if _linalg_loaded:
+        return
+    with _linalg_load_lock:
+        if not _linalg_loaded:
+            torch.linalg.cholesky(torch.eye(16, device = device))
+            _linalg_loaded = True
+
+
+def original_H(H_data: dict, device, cache: bool = False) -> torch.Tensor:
+    """The damped Hessian in the original basis, on device (undoing finalize_capture_H's rotation if rotated).
+    With `cache` the copy is kept in the H_data's per-device cache, for a Hessian many tensors share"""
+    dev_cache = H_data.setdefault("dev_cache", {}) if cache else None
+    H = dev_cache.get(("H_orig", device.index)) if cache else None
+    if H is None:
+        H_dev = H_data["H"].to(device).float()
+        H = unrotate_H(H_dev, H_data["su"]) if H_data.get("rotated", True) else H_dev
+        if cache:
+            dev_cache[("H_orig", device.index)] = H
+    return H
+
+
+def rotated_H(H_data: dict, device) -> torch.Tensor:
+    """The damped Hessian in the sign-flipped, Hadamard-rotated basis, on device (non-mutating if unrotated)"""
+    H_dev = H_data["H"].to(device).float()
+    if H_data.get("rotated", True):
+        return H_dev
+    return _rotate_H_inplace(H_dev.clone(), H_data["su"])
+
+
+# Floor on the scaled Hessian's diagonal, as a share of its mean (see scaled_ldl)
+SCALED_DIAG_FLOOR = 1e-3
+
+def scaled_ldl(H_orig: torch.Tensor, su: torch.Tensor, quant_args: dict) -> torch.Tensor:
+    """
+    Block LDL of the Hessian in the domain LDLQ actually quantizes in. finalize_capture_H factors the
+    sign-flipped, rotated Hessian once per input (shared by q/k/v, gate/up, experts), but regularize
+    then divides each tensor's rows by that tensor's own input scales, so an error left in a heavily
+    scaled row comes back at full size in the output while the shared factorization weights every row
+    alike. The metric for the regularized weight is P diag(su) H diag(su) P with the full su (signs and
+    scales, the global scale cancels), which takes one factorization per tensor. H_orig is the damped
+    Hessian in the original basis (original_H), left untouched. Returns L with a zero diagonal, as
+    ldlq() expects
+    """
+    load_linalg(H_orig.device)
+    s = su.view(-1).float().to(H_orig.device)
+    H = H_orig * s.unsqueeze(0)
+    H *= s.unsqueeze(1)
+    # An input channel the weight barely reads (a dead unit: its scale sits orders of magnitude below the
+    # rest) takes its share of finalize_capture_H's damping down with it. Once the rotation mixes it with
+    # live channels, that falls below what fp32 resolves, and a matrix that is positive definite on paper
+    # stops factoring. Such channels are held at a diagonal floor far under the live ones; an error left in
+    # them does not reach the output either way
+    d = H.diagonal()
+    d.clamp_(min = SCALED_DIAG_FLOOR * d.mean().item())
+    blockwise_preapply_had_r_(H, had_k)
+    blockwise_preapply_had_l_(H, had_k)
+    L, _ = block_ldl(H, 16, quant_args, False, debug_info = {"key": quant_args.get("key"), "su": su})
+    L.diagonal().zero_()
+    return L
+
+
+def damping_share(quant_args: dict) -> float:
+    """finalize_capture_H adds sigma_reg x the mean diagonal to H; as a share of the damped mean diagonal"""
+    r = quant_args.get("sigma_reg", 0.025)
+    return r / (1.0 + r)
+
+
+def refit_scales(weight: torch.Tensor, weight_q: torch.Tensor, H: torch.Tensor, su: torch.Tensor, sv: torch.Tensor,
+                 rounds: int = 2, chunk: int = 16384, damping: float = 0.0, report_before: bool = True):
+    """
+    Free post-quantization polish: refit the stored per-channel fp16 scales (suh on the input side, svh on
+    the output side) to the quantized weight in the Hessian metric, holding the trellis fixed. With
+    W, Q (k, n) in the original basis: per output column c_n = (q_n^T H w_n) / (q_n^T H q_n) (closed form);
+    per input row r solves ((Q Q^T) o H) r = rowsum(Q o (H W)); alternated. Returns the rescaled weight_q
+    and the output error before / after, trace(E H E^T) / trace(W H W^T) = |X E|^2 / |X W|^2 over the
+    calibration rows. The fits use H as given (damped); `damping` is the share of H's mean diagonal that
+    finalize_capture_H added, taken back out of the diagonal for the reported error only. The error before
+    the refit costs a pass over the weight that nothing else needs: None without `report_before`
+    """
+    dev = weight_q.device
+    H = H.to(dev)
+    k, n = weight_q.shape
+    load_linalg(dev)
+    d_off = damping * H.diagonal().mean().item() if damping > 0.0 else 0.0
+    single = n <= chunk
+    W_cached = (weight if weight.device == dev else weight.to(dev)).float() if single else None
+    def cols(x, a, b):
+        return W_cached if single else (x[:, a:b] if x.device == dev else x[:, a:b].to(dev)).float()
+    Q = weight_q
+    su = su.float().to(dev).view(k, 1).clone()
+    sv = sv.float().to(dev).view(1, n).clone()
+    # H W computed once; single-chunk layers stay cached on device, wide layers buffer in VRAM if MemFree allows
+    # else stream pinned CPU chunks through one explicit GPU staging slice (avoids GB10B uncached sysmem reads)
+    HW_buf = None
+    hw_chunks = None
+    hw_stage = None
+    if single:
+        hw_full = H @ W_cached
+        den = (W_cached * hw_full).sum().item()
+        w_sq_sum = W_cached.square().sum().item() if d_off > 0.0 else 0.0
+        if rounds > 0:
+            HW_buf = hw_full
+        else:
+            del hw_full
+    else:
+        if rounds > 0:
+            free_bytes = torch.cuda.mem_get_info(dev)[0] if dev.type == "cuda" else 0
+            if dev.type != "cuda" or k * n * 4 <= free_bytes * 0.5:
+                try:
+                    HW_buf = torch.empty((k, n), dtype = torch.float, device = dev)
+                except torch.OutOfMemoryError:
+                    HW_buf = None
+            hw_chunks = [] if HW_buf is None else None
+            hw_stage = torch.empty((k, min(chunk, n)), dtype = torch.float, device = dev) if HW_buf is None else None
+        den = 0.0
+        w_sq_sum = 0.0
+        for a in range(0, n, chunk):
+            b = min(a + chunk, n)
+            wc = cols(weight, a, b)
+            hw_c = H @ wc
+            den += (wc * hw_c).sum().item()
+            if d_off > 0.0:
+                w_sq_sum += wc.square().sum().item()
+            if rounds > 0:
+                if HW_buf is not None:
+                    HW_buf[:, a:b] = hw_c
+                else:
+                    try:
+                        cpu_c = torch.empty((k, b - a), dtype = torch.float, pin_memory = (dev.type == "cuda"))
+                    except RuntimeError:
+                        cpu_c = torch.empty((k, b - a), dtype = torch.float)
+                    cpu_c.copy_(hw_c)
+                    hw_chunks.append(cpu_c)
+            del wc, hw_c
+    den_err = den - d_off * w_sq_sum
+    def get_hw(ci, a, b):
+        if HW_buf is not None:
+            return HW_buf[:, a:b]
+        dst = hw_stage[:, :b - a]
+        dst.copy_(hw_chunks[ci], non_blocking = (dev.type == "cuda"))
+        return dst
+    def err(Qx):
+        e = 0.0
+        for a in range(0, n, chunk):
+            b = min(a + chunk, n)
+            E = cols(weight, a, b) - Qx[:, a:b]
+            HE = H @ E
+            if d_off > 0.0:
+                HE = HE - d_off * E
+            e += (E * HE).sum().item()
+        return e / max(den_err, 1e-30)
+    e_before = err(Q) if report_before else None
+    for _ in range(rounds):
+        # output-side scales
+        if single:
+            HQ = H @ Q
+            num = (Q * HW_buf).sum(0)
+            dn = (Q * HQ).sum(0)
+            del HQ
+        else:
+            num = torch.zeros(n, device = dev)
+            dn = torch.zeros(n, device = dev)
+            for ci, a in enumerate(range(0, n, chunk)):
+                b = min(a + chunk, n)
+                qc = Q[:, a:b]
+                hw_c = get_hw(ci, a, b)
+                HQ = H @ qc
+                num[a:b] = (qc * hw_c).sum(0)
+                dn[a:b] = (qc * HQ).sum(0)
+        c = torch.where(dn > 1e-30, num / dn.clamp(min = 1e-30), torch.ones_like(num))
+        Q *= c.view(1, n)
+        sv *= c.view(1, n)
+
+        # input-side scales
+        A = (Q @ Q.T) * H
+        A.diagonal().add_(1e-6 * A.diagonal().mean())
+        if single:
+            b_ = (Q * HW_buf).sum(1)
+        else:
+            b_ = torch.zeros(k, device = dev)
+            for ci, a in enumerate(range(0, n, chunk)):
+                b = min(a + chunk, n)
+                b_ += (Q[:, a:b] * get_hw(ci, a, b)).sum(1)
+        L_chol, info = torch.linalg.cholesky_ex(A)
+        if info.item() == 0:
+            r = torch.cholesky_solve(b_.unsqueeze(1), L_chol).squeeze(1)
+        else:
+            r = torch.linalg.solve(A, b_)
+        del A, L_chol
+        r = torch.where(torch.isfinite(r) & (r > 0), r, torch.ones_like(r))
+        Q *= r.view(k, 1)
+        su *= r.view(k, 1)
+    e_after = err(Q)
+    del HW_buf, hw_chunks, hw_stage, W_cached
+    return Q, su, sv, e_before, e_after
 
 
 def quantize_exl3(
@@ -1339,7 +2092,8 @@ def quantize_exl3(
         Dump extra stats
 
     :param swap_to_device:
-        If input tensor is on CPU, move to this device before quantization
+        Device a CPU-swapped weight came from. Accepted for API compatibility; the work always
+        happens on quant_args["devices"][0] and the weight is moved there
 
     :param save_reg:
         Save regularized tensor as image to the provided path
@@ -1358,14 +2112,12 @@ def quantize_exl3(
         tiles_k = weight.shape[0] // 16
 
         devices = quant_args["devices"]
-        if weight.device != torch.device(devices[0]):
-            weight = weight.to(devices[0])
-
-        device = weight.device if swap_to_device is None else swap_to_device
-        k, n = weight.shape
-
-        # Thread-local per-device RNG so concurrent multi-GPU workers never clobber global CUDA RNG
+        device = torch.device(devices[0])
+        # Same draws as seeding the global generator: su on H's device (if not drawn yet), then sv on the quant device
         gen = _make_gen(quant_args, device)
+        if weight.device != device:
+            weight = weight.to(device)
+        k, n = weight.shape
 
         # Get H, LDL decomp. and input/output sign flips
         q_fallback, H, L, su, H_diag = finalize_capture_H(H_data, quant_args, verbose, generator = gen)
@@ -1377,18 +2129,18 @@ def quantize_exl3(
             su = su.to(device)
         if H_diag is not None and H_diag.is_cuda:
             H_diag = H_diag.to(device)
-        sv = (torch.randn(n, device = device, generator = gen).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
+        sv = _random_signs(n, device, quant_args, gen).unsqueeze(0)
 
         # Move stored L to CPU (if not already), move working L to device
-        if H_data["L"] is not None:
+        if H_data["L"] is not None and not NO_SWAP:
             H_data["L"] = H_data["L"].cpu()
         if L is not None:
             L = L.to(device)
 
-        if swap_to_device is not None:
-            weight = weight.to(swap_to_device)
         if verbose:
-            weight_copy = weight.cpu()
+            weight_copy = weight.clone() if NO_SWAP else weight.cpu()
+        # The post-LDLQ scale refit compares against the original weight (regularize works in place)
+        weight_orig = weight.clone() if weight.numel() <= 5e8 or NO_SWAP else weight.cpu()
         weight_r = weight
         del weight
 
@@ -1421,11 +2173,21 @@ def quantize_exl3(
 
         # Select device for work buffers (CPU is slower for small tensors but saves a lot of VRAM on big ones)
         # TODO: Use pynvml or mem_get_info to predict whether CPU buffer is needed
-        if weight_r.numel() > 5e8:
+        if weight_r.numel() > 5e8 and not NO_SWAP:
             weight_r = weight_r.cpu()
 
-        # Quantize
-        if not q_fallback:
+        # The input scales regularize folded into the weight belong in the Hessian too (see scaled_ldl)
+        if not q_fallback and quant_args.get("scaled_hessian"):
+            L = scaled_ldl(original_H(H_data, device), su, quant_args)
+
+        # Quantize. An external output-side Hessian factor (YAQA-style Kronecker approximation, see ldlq_2hess)
+        # switches to error feedback along both axes
+        H_out_r = None
+        if not q_fallback and quant_args.get("H_out") is not None:
+            L_out, H_out_r = prepare_H_out(quant_args["H_out"], sv, quant_args, verbose, device)
+            weight_q, encoded_q = ldlq_2hess(weight_r.to(device), L, L_out, quant_args, pb)
+            del L, L_out
+        elif not q_fallback:
             weight_q, encoded_q = ldlq(weight_r, L, quant_args, pb)  #zxc
             del L
         else:
@@ -1433,20 +2195,49 @@ def quantize_exl3(
 
         pb.update(tiles_k)
 
-        # Metrics
-        if not q_fallback:
+        # Metrics. The scale refit below reports the error of what is stored and replaces the regularized-domain
+        # proxy, so that one is only worked out where it is shown or returned
+        refit = not q_fallback and H is not None and not quant_args.get("no_refit")
+        if q_fallback:
+            proxy_err = mse_err
+        elif refit and not verbose:
+            proxy_err = None
+            weight_r = None
+            H_out_r = None
+        elif H_out_r is None and weight_r.device.type == "cpu":
+            # Large tensors are quantized with CPU work buffers. Stream the one-sided proxy in column
+            # blocks instead of allocating a full-size fp32 error tensor on the host and on the device.
+            try:
+                Hd = rotated_H(H_data, device)
+                num, den = block_trace_pair_streamed(weight_r, weight_q, Hd, device)
+                proxy_err = num / max(den, 1e-8)
+            except torch.OutOfMemoryError:
+                proxy_err = -1.0
+            weight_r = None
+            Hd = None
+        else:
             try:
                 E = weight_r - weight_q  # may run on CPU
                 W = weight_r
-                Hd = H.to(device)
+                Hd = rotated_H(H_data, device)
                 weight_r = None
                 E = E.to(device)
-                num = block_trace(E, Hd)
+                if H_out_r is not None:
+                    # Two-sided proxy tr(E^T H_in E H_out) / tr(W^T H_in W H_out)
+                    W = W.to(device)
+                    num = ((Hd @ E) * (E @ H_out_r)).sum().item()
+                    den = ((Hd @ W) * (W @ H_out_r)).sum().item()
+                    if verbose:
+                        print(f"     - one-sided proxy:  {block_trace(E, Hd) / max(block_trace(W, Hd), 1e-8):.6f}")
+                else:
+                    num = block_trace(E, Hd)
+                    E = None
+                    W = W.to(device)
+                    den = block_trace(W, Hd)
                 E = None
-                W = W.to(device)
-                den = block_trace(W, Hd)
                 W = None
                 Hd = None
+                H_out_r = None
                 proxy_err = num / max(den, 1e-8)
             except torch.OutOfMemoryError:
                 weight_r = None
@@ -1454,27 +2245,43 @@ def quantize_exl3(
                 W = None
                 Hd = None
                 proxy_err = -1.0
-        else:
-            proxy_err = mse_err
 
         # free_mem()
 
-        if return_weight_q or verbose:
-            weight_q = weight_q.to(device)
-            weight_q = preapply_had_l(weight_q, had_k)
-            weight_q *= su
-            weight_q = preapply_had_r(weight_q, had_n)
-            weight_q *= sv
+        weight_q = weight_q.to(device)
+        weight_q = preapply_had_l_(weight_q, had_k)
+        weight_q *= su
+        weight_q = preapply_had_r_(weight_q, had_n)
+        weight_q *= sv
 
+        # Polish: refit the per-channel fp16 scales to the quantized weight (free at inference)
+        if refit:
+            # On the quantization device whichever device H is parked on, so the result doesn't depend on swapping
+            H_orig = original_H(H_data, device)
+            weight_q, su_f, sv_f, e_before, e_after = refit_scales(weight_orig, weight_q, H_orig, su, sv,
+                                                                   rounds = quant_args.get("refit_rounds", _default_refit_rounds()),
+                                                                   damping = damping_share(quant_args),
+                                                                   report_before = verbose)
+            del H_orig
+            su = su_f.view(-1, 1).to(su.dtype)
+            sv = sv_f.view(1, -1).to(sv.dtype)
             if verbose:
-                weight = weight_copy.to(device)
-                nmse = block_nmse(weight_q, weight)
-                print(f"     - quant nmse: {nmse:.6f}")
+                print(f"     - regularized-domain proxy err: {proxy_err:.6f}")
+                print(f"     - scale refit: proxy err {e_before:.6f} -> {e_after:.6f} ({100 * (1 - e_after / max(e_before, 1e-30)):.2f}%)")
+            # Report the output error of what is stored, in the original basis. The regularized-domain
+            # figure weights every row and column alike, which is off by the input and output scales
+            proxy_err = e_after
+        del weight_orig
+
+        if verbose:
+            weight = weight_copy.to(device)
+            nmse = block_nmse(weight_q, weight)
+            print(f"     - quant nmse: {nmse:.6f}")
 
         # Compile packed tensor
         suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
         svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
-        trellis = pack_trellis(encoded_q.to(device), quant_args)
+        trellis = pack_trellis(encoded_q.to(device), quant_args) if not quant_args.get("no_pack") else encoded_q
 
         out_tensors = {
             # "scale": weight_scale.to(dtype = torch.float, copy = True),
@@ -1485,21 +2292,7 @@ def quantize_exl3(
             "trellis": trellis,
         }
 
-        # Safetensors doesn't know what to do with a torch.uint32 tensor. Anyway, since the multipliers are now
-        # locked, the values in these tensors are never read, but they need to be present in the model files to
-        # indicate which codebook to use during inference, per individual tensor.
-        if quant_args.get("trellismx"):
-            out_tensors.update({
-                "trellismx": torch.tensor(codebook_trellismx_mult, dtype = torch.uint32).view(torch.int)
-            })
-        if quant_args.get("mcg"):
-            out_tensors.update({
-                "mcg": torch.tensor(codebook_mcg_mult, dtype = torch.uint32).view(torch.int)
-            })
-        if quant_args.get("mul1"):
-            out_tensors.update({
-                "mul1": torch.tensor(codebook_mul1_mult, dtype = torch.uint32).view(torch.int)
-            })
+        out_tensors.update(codebook_markers(quant_args))
 
         quant_args.update({
             "apply_out_scales": apply_out_scales,
@@ -1508,6 +2301,90 @@ def quantize_exl3(
         })
 
     return weight_q, proxy_err, out_tensors
+
+
+# Pinned staging buffers for _WeightStager, two per target device so an upload can be in
+# flight while the next host-side copy fills the other buffer. Grown to the largest tensor
+# seen; a worker thread owns its device, so per-device keying is contention-free
+_stage_bufs = {}
+_stage_bufs_lock = threading.Lock()
+
+def _get_stage_buf(device_index: int, slot: int, nbytes: int):
+    key = (device_index, slot)
+    with _stage_bufs_lock:
+        buf = _stage_bufs.get(key)
+        if buf is None or buf[0].numel() < nbytes:
+            buf = (torch.empty(nbytes, dtype = torch.uint8, pin_memory = True),
+                   torch.cuda.Event())
+            _stage_bufs[key] = buf
+        return buf
+
+
+def _materialize(w, device) -> torch.Tensor:
+    """A weight as a tensor on `device`: packed conversion-time inners (LinearFP16Packed) dequantize there"""
+    return w.dequant_weight(device) if hasattr(w, "dequant_weight") else w
+
+
+class _WeightStager:
+    """
+    Stages CPU-swapped weights to the device through pinned buffers on a side stream, one
+    tensor ahead of consumption, casting to fp32 on the device. Replaces the former CPU-side
+    .float() + pageable synchronous upload: half the PCIe bytes (checkpoints are fp16/bf16),
+    pinned bandwidth, and the copy overlaps the previous tensor's regularization.
+    """
+
+    def __init__(self, device: torch.device):
+        self.device = device
+        self.copy_stream = torch.cuda.Stream(device = device)
+        self.slot = 0
+        self.pending = {}
+
+    def prefetch(self, t: int, w):
+        if t in self.pending:
+            return
+        if hasattr(w, "dequant_weight"):
+            # A packed (natively quantized) weight: dequantized on this device, on the consuming stream
+            self.pending[t] = (w.dequant_weight(self.device), None)
+            return
+        if w.is_cuda:
+            self.pending[t] = (w if w.device == self.device else w.to(self.device), None)
+            return
+        nbytes = w.numel() * w.element_size()
+        buf, reuse_ev = _get_stage_buf(self.device.index, self.slot, nbytes)
+        self.slot ^= 1
+        # The buffer's previous async upload must have drained before the host memcpy refills it
+        reuse_ev.synchronize()
+        pin = buf[:nbytes].view(w.dtype).view(w.shape)
+        pin.copy_(w)
+        with torch.cuda.stream(self.copy_stream):
+            # dev_w MUST be allocated on the copy stream.
+            dev_w = torch.empty(w.shape, dtype = w.dtype, device = self.device)
+            dev_w.copy_(pin, non_blocking = True)
+            reuse_ev.record(self.copy_stream)
+        ev = torch.cuda.Event()
+        ev.record(self.copy_stream)
+        self.pending[t] = (dev_w, ev)
+
+    def get_raw(self, t: int, w: torch.Tensor) -> torch.Tensor:
+        self.prefetch(t, w)
+        dev_w, ev = self.pending.pop(t)
+        if ev is not None:
+            torch.cuda.current_stream(self.device).wait_event(ev)
+            # The block belongs to the copy stream's pool; mark its use on the consuming stream
+            # so its eventual free isn't recycled under a later async upload
+            dev_w.record_stream(torch.cuda.current_stream(self.device))
+        return dev_w
+
+
+def _orig_for_refit(dev_w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (fp32_work_weight, original_for_refit) keeping FP16/BF16 originals at half VRAM without cloning"""
+    keep_on_dev = dev_w.numel() <= 5e7 or NO_SWAP
+    if dev_w.dtype in (torch.float16, torch.bfloat16):
+        orig = dev_w if keep_on_dev else dev_w.cpu()
+        return dev_w.float(), orig
+    w = dev_w if dev_w.dtype == torch.float else dev_w.float()
+    orig = w.clone() if keep_on_dev else w.cpu()
+    return w, orig
 
 
 def quantize_exl3_batch(
@@ -1552,15 +2429,17 @@ def quantize_exl3_batch(
     progress_text = None if not progress_str else progress_str.replace("<step>", "Preparing")
     with ProgressBar(progress_text, 100) as pb:
 
-        # Finalize Hessians, replicating the serial path's per-tensor RNG stream using thread-local Generators.
-        # Fallback tensors are handled individually by quantize_exl3
+        # Finalize Hessians, replicating the serial path's per-tensor RNG stream. Fallback tensors are
+        # handled individually by quantize_exl3
         finalized = []
         batch_idx = []
         for t in range(n_t):
             qa = quant_args_list[t]
-            h_dev = H_datas[t]["H"].device if not H_datas[t]["H"].is_meta else H_datas[t]["device"]
-            gen = _make_gen(qa, h_dev)
-            q_fallback, H, L, su, H_diag = finalize_capture_H(H_datas[t], qa, verbose, generator = gen)
+            # Unswap and factor on the device doing the quantization rather than on the capture
+            # device, which would otherwise factor every tensor of the layer for all threads
+            if "H_swap_device" in H_datas[t]:
+                H_datas[t]["H_swap_device"] = device
+            q_fallback, H, L, su, H_diag = finalize_capture_H(H_datas[t], qa, verbose)
             if q_fallback:
                 finalized.append(None)
             else:
@@ -1569,40 +2448,39 @@ def quantize_exl3_batch(
 
         for t in range(n_t):
             if finalized[t] is None:
-                results[t] = quantize_exl3(weights[t], H_datas[t], quant_args_list[t], False, None, verbose)[1:]
+                results[t] = quantize_exl3(_materialize(weights[t], device).float(), H_datas[t], quant_args_list[t], False, None, verbose)[1:]
 
         if not batch_idx:
             return results
 
-        # Regularize each tensor with the scale search deferred, then search all scales in one batch
+        # Regularize each tensor with the scale search deferred, then search all scales in one
+        # batch. Weights arrive in checkpoint precision on the CPU; the stager uploads tensor
+        # t+1 while tensor t regularizes and casts to fp32 on the device
+        stager = _WeightStager(device)
+        stager.prefetch(batch_idx[0], weights[batch_idx[0]])
         regs = {}
-        for t in batch_idx:
+        origs = {}
+        for bi, t in enumerate(batch_idx):
             qa = quant_args_list[t]
             H, L, su, H_diag = finalized[t]
-            weight = weights[t]
-            if weight.device != device:
-                weight = weight.to(device)
+            weight, origs[t] = _orig_for_refit(stager.get_raw(t, weights[t]))
+            if bi + 1 < len(batch_idx):
+                stager.prefetch(batch_idx[bi + 1], weights[batch_idx[bi + 1]])
             if su.is_cuda:
                 su = su.to(device)
             if H_diag is not None and H_diag.is_cuda:
                 H_diag = H_diag.to(device)
-            gen = _make_gen(qa, device)
-            sv = (torch.randn(weight.shape[1], device = device, generator = gen).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
+            sv = _random_signs(weight.shape[1], device, qa).unsqueeze(0)
             apply_out_scales, weight_r, _, su, sv = regularize(
                 weight, su, sv, qa, verbose, H_diag, None, skip_g_scale = True)
             regs[t] = [weight_r, su, sv, apply_out_scales]
             weights[t] = None
 
-        samples = [sample_scale_tiles(regs[t][0]) for t in batch_idx]
+        samples = [sample_scale_tiles(regs[t][0]) * ldlq_drift(qa0["K"]) for t in batch_idx]
         scales = g_scale_search_batch(samples, qa0)
         del samples
         g_scales = {}
         for t, (g_scale, _) in zip(batch_idx, scales):
-            if quant_args_list[t].get("shared_in") is not None and quant_args_list[t]["shared_in"].get("g") is not None:
-                regs[t][0] *= g_scale          # per-matrix g; su already = su / g_shared
-                regs[t][2] /= g_scale          # sv already carries g_shared, now g_shared / g_e
-                g_scales[t] = g_scale
-                continue
             regs[t][0] *= g_scale
             regs[t][1] /= g_scale
             g_scales[t] = g_scale
@@ -1611,142 +2489,191 @@ def quantize_exl3_batch(
         progress_text = None if not progress_str else progress_str.replace("<step>", "Quantizing")
         pb.new_task(progress_text, tiles_k)
 
-        # Group tensors sharing the same H_data object (e.g. gate_proj + up_proj per expert) so LDLQ
-        # concatenates them along dim=1 under one L, halving Ls VRAM and baddbmm traffic.
-        groups_map = {}
-        groups = []
-        for t in batch_idx:
-            hid = id(H_datas[t])
-            if hid not in groups_map:
-                g = []
-                groups_map[hid] = g
-                groups.append(g)
-            groups_map[hid].append(t)
-
         # Quantize
-        weight_rs_map = {}
-        weight_qs_map = {}
-        encodeds_map = {}
-        if len(groups) == 1:
-            g = groups[0]
-            L = finalized[g[0]][1].to(device)
-            widths = [regs[t][0].shape[1] for t in g]
-            weight_r_cat = torch.cat([regs[t][0] for t in g], dim = 1)
-            for t in g:
+        scaled = qa0.get("scaled_hessian")
+        # A shared H_data serves many groups spread over several device threads; cache the
+        # device copies of L (and H, below) in the dict so each device pays the transfer
+        # once per layer instead of once per group. A benign race can duplicate a copy;
+        # the loser's tensor is simply collected
+        dev_cache = H_datas[batch_idx[0]].setdefault("dev_cache", {}) if shared_H else None
+        if shared_H and not scaled:
+            L = dev_cache.get(("L", device.index))
+            if L is None:
+                L = finalized[batch_idx[0]][1].to(device)
+                dev_cache[("L", device.index)] = L
+            widths = [regs[t][0].shape[1] for t in batch_idx]
+            weight_r_cat = torch.cat([regs[t][0] for t in batch_idx], dim = 1)
+            for t in batch_idx:
                 regs[t][0] = None
             weight_q_cat, encoded_cat = ldlq(weight_r_cat, L, qa0, pb)
-            del L
-            for t, wr, wq, enc in zip(
-                g,
-                torch.split(weight_r_cat, widths, dim = 1),
-                torch.split(weight_q_cat, widths, dim = 1),
-                torch.split(encoded_cat, [w // 16 for w in widths], dim = 1),
-            ):
-                weight_rs_map[t] = wr
-                weight_qs_map[t] = wq
-                encodeds_map[t] = enc
+            L = None   # device copy stays cached in H_data for the layer's remaining groups
+            weight_rs = list(torch.split(weight_r_cat, widths, dim = 1))
+            weight_qs = list(torch.split(weight_q_cat, widths, dim = 1))
+            encodeds = list(torch.split(encoded_cat, [w // 16 for w in widths], dim = 1))
         else:
-            group_widths = [[regs[t][0].shape[1] for t in g] for g in groups]
-            group_totals = [sum(ws) for ws in group_widths]
-            if len(set(group_totals)) == 1 and any(len(g) > 1 for g in groups):
+            # Per-tensor L: same-shape tensors stack into one batched pass. With scaled Hessians a shared
+            # H no longer means a shared L, so the concatenated layout above is replaced by stacks per
+            # shape (gate/up of a group of experts are one stack; q/k/v fall into two). Each stack's L
+            # is factored here and released with the pass, so the extra memory is one stack's worth
+            by_shape = {}
+            for t in batch_idx:
+                by_shape.setdefault(tuple(regs[t][0].shape), []).append(t)
+            outs = {}
+
+            # Unscaled Hessians, several tensors per Hessian (gate/up of each expert) and equal total widths: one
+            # concatenated group per Hessian, so a stack holds one L per group instead of one per tensor
+            groups_map = {}
+            for t in batch_idx:
+                groups_map.setdefault(id(H_datas[t]), []).append(t)
+            groups = list(groups_map.values())
+            grouped = (
+                not scaled and not shared_H and any(len(g) > 1 for g in groups) and
+                len(set(sum(regs[t][0].shape[1] for t in g) for g in groups)) == 1
+            )
+            if grouped:
+                group_widths = [[regs[t][0].shape[1] for t in g] for g in groups]
                 Ls = torch.stack([finalized[g[0]][1].to(device) for g in groups])
                 weight_r_stack = torch.stack([torch.cat([regs[t][0] for t in g], dim = 1) for g in groups])
                 for t in batch_idx:
                     regs[t][0] = None
                 weight_q_stack, encoded_stack = ldlq_batched(weight_r_stack, Ls, qa0, pb)
                 del Ls
-                for gi, g in enumerate(groups):
-                    ws = group_widths[gi]
-                    for t, wr, wq, enc in zip(
+                for g, ws, wr, wq, enc in zip(groups, group_widths, weight_r_stack.unbind(0), weight_q_stack.unbind(0), encoded_stack.unbind(0)):
+                    for t, r_, q_, e_ in zip(
                         g,
-                        torch.split(weight_r_stack[gi], ws, dim = 1),
-                        torch.split(weight_q_stack[gi], ws, dim = 1),
-                        torch.split(encoded_stack[gi], [w // 16 for w in ws], dim = 1),
+                        torch.split(wr, ws, dim = 1),
+                        torch.split(wq, ws, dim = 1),
+                        torch.split(enc, [w // 16 for w in ws], dim = 1),
                     ):
-                        weight_rs_map[t] = wr
-                        weight_qs_map[t] = wq
-                        encodeds_map[t] = enc
-                del weight_r_stack, weight_q_stack, encoded_stack
-            else:
-                Ls = torch.stack([finalized[t][1].to(device) for t in batch_idx])
-                weight_r_stack = torch.stack([regs[t][0] for t in batch_idx])
-                for t in batch_idx:
+                        outs[t] = (r_, q_, e_)
+                by_shape = {}
+            for ts in by_shape.values():
+                if scaled:
+                    # Tensors sharing a Hessian (gate/up of an expert) unrotate it once; each L is copied into a
+                    # preallocated stack instead of holding the list and the stacked copy at the same time
+                    sk = regs[ts[0]][0].shape[0]
+                    Ls = torch.empty((len(ts), sk, sk), dtype = torch.float, device = device)
+                    rem = {}
+                    if not shared_H:
+                        for t in ts:
+                            hid = id(H_datas[t])
+                            rem[hid] = rem.get(hid, 0) + 1
+                    h_orig_local = {}
+                    for li, t in enumerate(ts):
+                        if shared_H:
+                            h_o = original_H(H_datas[t], device, cache = True)
+                        else:
+                            hid = id(H_datas[t])
+                            rem[hid] -= 1
+                            h_o = h_orig_local.get(hid)
+                            if h_o is None:
+                                h_o = original_H(H_datas[t], device, cache = False)
+                                if rem[hid] > 0:
+                                    h_orig_local[hid] = h_o
+                            elif rem[hid] == 0:
+                                del h_orig_local[hid]
+                        Ls[li].copy_(scaled_ldl(h_o, regs[t][1], quant_args_list[t]))
+                        del h_o
+                    del h_orig_local
+                else:
+                    Ls = torch.stack([finalized[t][1].to(device) for t in ts])
+                weight_r_stack = torch.stack([regs[t][0] for t in ts])
+                for t in ts:
                     regs[t][0] = None
-                weight_q_stack, encoded_stack = ldlq_batched(weight_r_stack, Ls, qa0, pb)
+                weight_q_stack, encoded_stack = ldlq_batched(weight_r_stack, Ls, qa0, pb if len(by_shape) == 1 else None)
                 del Ls
-                for bi, t in enumerate(batch_idx):
-                    weight_rs_map[t] = weight_r_stack[bi]
-                    weight_qs_map[t] = weight_q_stack[bi]
-                    encodeds_map[t] = encoded_stack[bi]
-                del weight_r_stack, weight_q_stack, encoded_stack
+                for t, wr, wq, enc in zip(ts, weight_r_stack.unbind(0), weight_q_stack.unbind(0), encoded_stack.unbind(0)):
+                    outs[t] = (wr, wq, enc)
+            weight_rs = [outs[t][0] for t in batch_idx]
+            weight_qs = [outs[t][1] for t in batch_idx]
+            encodeds = [outs[t][2] for t in batch_idx]
+            del outs
 
         pb.update(tiles_k)
 
-        # Per-tensor metrics and packing (reuse Hd across tensors sharing the same H_data)
-        for g in groups:
-            Hd = finalized[g[0]][0].to(device)
-            for t in g:
-                qa = quant_args_list[t]
-                _, su, sv, apply_out_scales = regs[t]
-                wr = weight_rs_map.pop(t)
-                wq = weight_qs_map.pop(t)
-                enc = encodeds_map.pop(t)
+        # Like quantize_exl3, park the stored factor on the CPU once the recursion has run: a layer
+        # of distinct per-expert factors would otherwise accumulate on the device until the layer
+        # is done. Tensors sharing the Hessian keep the per-device copy cached above
+        for t in batch_idx:
+            hd = H_datas[t]
+            if hd.get("L") is not None and hd["L"].is_cuda and not NO_SWAP:
+                hd["L"] = hd["L"].cpu()
+
+        # Per-tensor metrics and packing. Keep the device copy of H/H_orig only while consecutive tensors
+        # share a Hessian, and lazily compute rotated_H vs original_H according to `refit`
+        Hd = None
+        H_orig = None
+        prev_hid = None
+        for bi, t in enumerate(batch_idx):
+            qa = quant_args_list[t]
+            _, su, sv, apply_out_scales = regs[t]
+            if not shared_H and id(H_datas[t]) != prev_hid:
+                H_orig = None
+                Hd = None
+            prev_hid = id(H_datas[t])
+            # As in quantize_exl3, the refit's error replaces the regularized-domain proxy
+            refit = not qa.get("no_refit")
+            if refit:
+                proxy_err = None
+            else:
+                if shared_H:
+                    if Hd is None:
+                        Hd = dev_cache.get(("H_rot", device.index))
+                        if Hd is None:
+                            Hd = rotated_H(H_datas[t], device)
+                            dev_cache[("H_rot", device.index)] = Hd
+                elif Hd is None:
+                    Hd = rotated_H(H_datas[t], device)
                 try:
-                    # Post-LDLQ closed-form optimal per-column sv rescaling: minimizes
-                    # (W[:, j] - alpha_j W_rec[:, j])^T H (W[:, j] - alpha_j W_rec[:, j])
-                    # at ~2 ms/matrix, 0 extra bits, 100% standard EXL3 format.
-                    if qa.get("post_ldlq_sv", True):
-                        A_r = preapply_had_r(wq, had_n)
-                        B_r = preapply_had_r(wr, had_n)
-                        HA_r = Hd @ A_r
-                        alpha = ((HA_r * B_r).sum(dim = 0, keepdim = True) /
-                                 (HA_r * A_r).sum(dim = 0, keepdim = True).clamp_min(1e-12)).clamp(0.5, 2.0)
-                        sv = sv * alpha
-                        E_r = B_r - A_r * alpha
-                        num = ((Hd @ E_r) * E_r).sum().item()
-                        den = ((Hd @ B_r) * B_r).sum().item()
-                        del A_r, B_r, HA_r, E_r, alpha
-                    else:
-                        E = wr - wq
-                        num = block_trace(E, Hd)
-                        E = None
-                        den = block_trace(wr, Hd)
+                    E = weight_rs[bi] - weight_qs[bi]
+                    num = block_trace(E, Hd)
+                    E = None
+                    den = block_trace(weight_rs[bi], Hd)
                     proxy_err = num / max(den, 1e-8)
                 except torch.OutOfMemoryError:
                     E = None
                     proxy_err = -1.0
-                wr = None
-                wq = None
+            weight_rs[bi] = None
 
-                suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
-                svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
-                trellis = pack_trellis(enc.contiguous(), qa)
-                enc = None
+            # Polish: refit the per-channel fp16 scales to the quantized weight (free at inference)
+            if refit:
+                wq = weight_qs[bi].to(device)
+                wq = preapply_had_l_(wq, had_k)
+                wq *= su
+                wq = preapply_had_r_(wq, had_n)
+                wq *= sv
+                if H_orig is None:
+                    H_orig = original_H(H_datas[t], device, cache = shared_H)
+                _, su_f, sv_f, e_before, e_after = refit_scales(origs[t], wq, H_orig, su, sv,
+                                                                rounds = qa.get("refit_rounds", _default_refit_rounds()),
+                                                                damping = damping_share(qa),
+                                                                report_before = verbose)
+                del wq
+                su = su_f.view(-1, 1).to(su.dtype)
+                sv = sv_f.view(1, -1).to(sv.dtype)
+                if verbose:
+                    print(f"     - scale refit: proxy err {e_before:.6f} -> {e_after:.6f} ({100 * (1 - e_after / max(e_before, 1e-30)):.2f}%)")
+                proxy_err = e_after
+            origs[t] = None
+            weight_qs[bi] = None
 
-                out_tensors = {
-                    "suh": suh,
-                    "svh": svh,
-                    "trellis": trellis,
-                }
-                if qa.get("trellismx"):
-                    out_tensors.update({
-                        "trellismx": torch.tensor(codebook_trellismx_mult, dtype = torch.uint32).view(torch.int)
-                    })
-                if qa.get("mcg"):
-                    out_tensors.update({
-                        "mcg": torch.tensor(codebook_mcg_mult, dtype = torch.uint32).view(torch.int)
-                    })
-                if qa.get("mul1"):
-                    out_tensors.update({
-                        "mul1": torch.tensor(codebook_mul1_mult, dtype = torch.uint32).view(torch.int)
-                    })
+            suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
+            svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
+            trellis = pack_trellis(encodeds[bi].contiguous(), qa)
+            encodeds[bi] = None
 
-                qa.update({
-                    "apply_out_scales": apply_out_scales,
-                    "g_scale": g_scales[t],
-                    "q_fallback": False,
-                })
-                results[t] = (proxy_err, out_tensors)
-            Hd = None
+            out_tensors = {
+                "suh": suh,
+                "svh": svh,
+                "trellis": trellis,
+            }
+            out_tensors.update(codebook_markers(qa))
+
+            qa.update({
+                "apply_out_scales": apply_out_scales,
+                "g_scale": g_scales[t],
+                "q_fallback": False,
+            })
+            results[t] = (proxy_err, out_tensors)
 
     return results
